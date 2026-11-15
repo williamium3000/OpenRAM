@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wam-future 训练框架设计</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@500;600&family=Noto+Sans+SC:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  /* layout: single reading column, wide tables/code scroll in place */
+  --ink:#1b2430; --muted:#5b6675; --paper:#f7f8fa; --panel:#ffffff; --rule:#d9dee6; --accent:#1f6f8b;
+  --display:"IBM Plex Sans", "Noto Sans SC", system-ui, sans-serif;
+  --body:"Noto Sans SC", "IBM Plex Sans", system-ui, sans-serif;
+  --mono:"IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--ink:#e4e8ee;--muted:#9aa5b4;--paper:#12161c;--panel:#1a2029;--rule:#2c3440;--accent:#5fb3cf;color-scheme:dark}}
+:root[data-theme="dark"]{--ink:#e4e8ee;--muted:#9aa5b4;--paper:#12161c;--panel:#1a2029;--rule:#2c3440;--accent:#5fb3cf;color-scheme:dark}
+html{background:var(--paper)}
+body{background:var(--paper);color:var(--ink);font-family:var(--body);font-size:16px;line-height:1.7;margin:0}
+main{max-width:980px;margin:0 auto;padding:40px 20px 80px}
+h1,h2,h3{font-family:var(--display);line-height:1.3;text-wrap:balance}
+h1{font-size:1.9rem;margin:0 0 .6rem}
+h2{font-size:1.35rem;margin:2.6rem 0 .8rem;padding-top:1.2rem;border-top:1px solid var(--rule)}
+h3{font-size:1.1rem;margin:1.8rem 0 .5rem}
+p,li{max-width:72ch}
+a{color:var(--accent)}
+blockquote{margin:0 0 1.5rem;padding:.6rem 1rem;border-left:3px solid var(--accent);background:var(--panel);color:var(--muted);font-size:.92rem}
+blockquote p{margin:.2rem 0}
+code{font-family:var(--mono);font-size:.86em;background:var(--panel);border:1px solid var(--rule);border-radius:4px;padding:0 .3em}
+.cw{overflow-x:auto;background:var(--panel);border:1px solid var(--rule);border-radius:6px;margin:1rem 0}
+pre{margin:0;padding:14px 16px;font-size:.84rem;line-height:1.55}
+pre code{background:none;border:0;padding:0}
+.tw{overflow-x:auto;margin:1rem 0}
+table{border-collapse:collapse;font-size:.9rem;min-width:100%;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{font-family:var(--display);font-weight:600;color:var(--muted);border-bottom:2px solid var(--rule)}
+hr{border:0;border-top:1px solid var(--rule);margin:2rem 0}
+strong{font-weight:650}
+</style></head><body><main><h1>wam-future 训练框架设计（v0 草案）</h1>
+<blockquote>
+<p>日期：2026-11-05 · 状态：草案，待团队评审
+依据：对 ~35 个开源 action model repo 的代码 + issue 调研，详细笔记见 <code>docs/survey/</code>：
+<code>vla_frameworks.md</code>（LeRobot/openpi/GR00T/StarVLA/Dexbotic/VLA Foundry/LingBot-VLA/OpenVLA）、
+<code>lab_vla_and_rl.md</code>（InternVLA/X-VLA/RDT/wall-x/Galaxea/MolmoAct/Being-H/Xiaomi + RLinf/SimpleVLA-RL）、
+<code>wam_repos.md</code>（OpenWAM×2/FastWAM/LingBot-VA/DreamZero/Cosmos Policy/GigaWorld/Motus/GE-Act/UVA/UWM/VPP/Faster-WAM 等）、
+<code>infra.md</code>（数据格式、视频 DiT 训练 infra、评测 harness、配置与复现）。
+包名暂用 <code>actionkit</code>（占位，待定）。</p>
+</blockquote>
+<hr />
+<h2>0. 定位：我们要的是什么样的 repo</h2>
+<p><strong>科研目标</strong>：回答 "future prediction 对 action 的帮助，来自训练时塑造的 representation，还是测试时的 imagination"，并且在 ID / OOD 两种条件下都给出可信结论。</p>
+<p>这决定了框架的第一优先级不是 "支持最多模型"，而是：</p>
+<ol>
+<li><strong>消融是一等公民</strong>：架构、可见性 mask、每流 timestep、推理 schedule、测试时对 future 的干预，全部是有类型、可枚举、有单测的配置项。</li>
+<li><strong>结果可信</strong>：没有静默 fallback、没有隐藏默认值、训练/评测/部署走同一套代码，评测有统计显著性。</li>
+<li><strong>能扩到预训练规模</strong>：同一套代码从单卡 tiny 消融到多机 14B 预训练。</li>
+</ol>
+<p>调研中最反复出现的教训：<strong>现有 repo 的结论之所以互相矛盾，很大一部分是实现差异，不是科学差异</strong>。例如：</p>
+<ul>
+<li>Faster-WAM 声称的 "测试时 future conditioning" 在代码里其实是 <strong>pure-noise future 槽位过一遍</strong>（<code>jointwam.py:264-430</code>），并没有生成未来；其自己的消融显示多去噪反而 OOD 下降（73.6 → 68.3）。</li>
+<li>"测试时删 future" 只有当训练时 action 本来就看不到 future 才是 in-distribution；否则（如 Efficient-WAM 86.7→65.8）是混淆的。</li>
+<li>OpenWAM-Official 部署默认开 velocity cache + compile；LingBot-VA 代码里步数 25/50 而论文 3/10；FastWAM 的 <code>sigma_shift</code> 覆盖会同时改两条流。</li>
+<li>RoboTwin 各论文里 395 行报告数字只有 31 行可互相比较（vla-eval 统计）。</li>
+</ul>
+<p>所以：<strong>框架本身就是实验仪器，仪器的正确性优先于功能数量。</strong></p>
+<hr />
+<h2>1. 设计原则（每条都对应调研中踩过的坑）</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>#</th>
+<th>原则</th>
+<th>反例（来自调研）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P1</td>
+<td><strong>Fail loudly</strong>：严格 config schema（未知 key 报错、每个字段必须被消费）、checkpoint 加载断言 100% key 覆盖、取样失败直接报错不换样本</td>
+<td>Cosmos Policy 静默跳过预训练权重（疑似 RoboCasa 42% vs 67%）；GR00T/StarVLA 死配置项；StarVLA/Dexbotic 失败样本随机替换；AlphaBrain 把 loss&gt;100 置零</td>
+</tr>
+<tr>
+<td>P2</td>
+<td><strong>一个事实只有一份代码</strong>：normalize、图像预处理、mask 生成、schedule 在 train/eval/serve 共用同一实现</td>
+<td>wall-x #113 两套 normalize 导致 eval NaN；OpenWAM #13 BGR/RGB 两个 loader 不一致</td>
+</tr>
+<tr>
+<td>P3</td>
+<td><strong>mask 是 batch 的一等字段</strong>：<code>is_pad</code>、<code>action_dim_mask</code>、<code>has_action</code>、<code>has_video</code> 必须进 loss 和 attention，且有断言</td>
+<td>openpi / LeRobot pi0 / LingBot-VLA 在 padding 上算 loss；OpenWAM / Motus padding token 在 attention 里可见</td>
+</tr>
+<tr>
+<td>P4</td>
+<td><strong>没有隐藏默认</strong>：所有推理加速（cache、step skip、compile、CFG）显式配置，并写进每条评测结果 JSON</td>
+<td>OpenWAM deploy velocity cache、DreamZero cos&gt;0.95 跳步</td>
+</tr>
+<tr>
+<td>P5</td>
+<td><strong>Checkpoint 自包含</strong>：权重 + 解析后 config + processor（norm stats、action spec、相机顺序、VAE/text encoder id）+ provenance（git sha、数据指纹）</td>
+<td>openpi 从 model type 推 norm 类型导致发布 ckpt 坏掉（#849）；LingBot-VLA ckpt 不含 norm stats</td>
+</tr>
+<tr>
+<td>P6</td>
+<td><strong>真正的 resume</strong>：模型/优化器/调度器/EMA/dataloader 位置/每 rank RNG 全部保存，测试断言 resume 后 loss bitwise 一致</td>
+<td>InternVLA-M1、X-VLA、StarVLA、OpenVLA 只存权重；openpi 不存数据位置；Being-H 跨实验复用 RNG 文件</td>
+</tr>
+<tr>
+<td>P7</td>
+<td><strong>随机性按 rank 正确派生</strong>：数据 shuffle 全局一致、噪声/timestep 每 rank 不同</td>
+<td>DreamZero 每 rank 同 shuffle seed 导致 batch 重复（#91）；LeRobot 疑似全 rank 同 seed</td>
+</tr>
+<tr>
+<td>P8</td>
+<td><strong>评测协议是命名的、可复现的、带统计的</strong></td>
+<td>GR00T LIBERO 跑 200 而非 500 episode；SimplerEnv 打分口径不一</td>
+</tr>
+<tr>
+<td>P9</td>
+<td><strong>只 vendor Apache/MIT 代码</strong>：AGPL / 非商用 / 带附加条款的只借鉴思路</td>
+<td>Stanford OpenWAM（AGPL）、GE-Act / Flash-WAM / Galaxea（非商用）、StarVLA / AlphaBrain（附加署名条款）</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>2. 整体架构</h2>
+<div class="cw"><pre><code>actionkit/
+├── data/            # 原始 episode → 训练样本
+│   ├── store/       #   LeRobot-v3 布局 reader（自写；整数帧索引；元数据校验）
+│   ├── embodiment/  #   具名槽位 action/state spec + dim mask + 控制频率
+│   ├── window.py    #   采样窗口：obs/history/future 帧、action chunk、各类 mask
+│   ├── mixture.py   #   mix_ratio × len^α 加权；确定性全局 sampler（seed, epoch, offset）
+│   └── cache/       #   text-embedding cache（默认开）、版本化 VAE latent cache（可选）
+├── processors/      # 可序列化 pipeline（normalize / resize / tile / 时间重采样），存进 ckpt
+├── model/
+│   ├── streams/     #   VideoStream(Wan2.2-5B, Wan2.1-14B, Cosmos…), ActionStream(ActionDiT), VLMStream(可选)
+│   ├── block.py     #   统一 block 协议：prepare / pre_attn / post_attn / finalize
+│   ├── compose/     #   single(vanilla|moe) / dual(joint_self|cross|cross_detached|idm) / tri
+│   └── visibility/  #   声明式可见性规格 → FlexAttention BlockMask（训练）/ 剪枝后的推理图
+├── flow/            # FlowConvention、每流 time sampler、loss 权重、solver、2-D 推理 schedule
+├── interventions/   # ★ 测试时 future 干预（本项目的核心实验仪器）
+├── train/           # Trainer + Strategy(DDP|FSDP2|HSDP) + EMA + DCP checkpoint + 指标/MFU
+├── policy/          # 统一 Policy 接口（eval / serve / RL 共用）
+├── serve/           # websocket + msgpack，capability 握手，RTC / async
+├── eval/            # 适配 vla-evaluation-harness；协议 preset；统计检验；结果 ledger
+├── probes/          # 表征分析：linear probe、干预敏感度、attention 归因
+└── recipes/         # 类型化 Python 配方（= 实验定义），tyro 做叶子覆盖
+tests/               # 见 §9
+docs/                # 本文档 + survey/
+</code></pre></div>
+<p>依赖方向严格单向：<code>data → processors → model/flow → policy → train/serve/eval</code>；<code>interventions</code> 和 <code>probes</code> 只依赖 <code>policy</code> 接口。</p>
+<hr />
+<h2>3. 数据层</h2>
+<p><strong>格式</strong>：采用 LeRobot v3 目录布局（parquet + 多 episode mp4 + <code>meta/episodes</code>），但<strong>自己写 reader</strong>：
+- 按<strong>整数帧索引</strong>寻址，不用浮点时间戳（lerobot #5187 审计 38 个 Hub 数据集有漂移；#4976 错误 offset 静默返回错帧）。
+- 加载时校验 episode 元数据（#5039：28 个 episode 指向视频末尾之外）。
+- 不用 RLDS/dlimp（TF 依赖、内存增长、无法中途 resume、各 rank 非互斥分片）。</p>
+<p><strong>Embodiment spec</strong>（借鉴 RDT <code>state_vec.py</code>、wall-x <code>dof_config</code>、GR00T <code>ActionConfig</code>、LingBot-VLA robot YAML）：</p>
+<div class="cw"><pre><code class="language-python">@dataclass(frozen=True)
+class EmbodimentSpec:
+    name: str
+    control_hz: float
+    action_slots: tuple[Slot, ...]   # 具名槽位：(&quot;right_eef_pos&quot;, 3), (&quot;right_eef_rot6d&quot;, 6), (&quot;right_gripper&quot;, 1) …
+    state_slots: tuple[Slot, ...]
+    cameras: tuple[str, ...]          # 固定顺序，写进 ckpt
+    rotation_format: str              # quat_xyzw / rot6d / …；显式，杜绝 quaternion 顺序 bug（X-VLA #93）
+    gripper_convention: str           # open=1 / open=0；只在 spec 里声明，不在模型 wrapper 里翻转
+</code></pre></div>
+<ul>
+<li>统一动作空间 = 所有槽位的并集，padding 到固定维度；每个样本带 <code>action_dim_mask</code>。</li>
+<li>可选：按<strong>固定未来时长</strong>重采样 action chunk，统一不同控制频率（X-VLA <code>domain_handler</code>）。</li>
+</ul>
+<p><strong>训练样本</strong>（一个 dict，所有 mask 都是必填字段）：</p>
+<div class="cw"><pre><code>obs_frames [V, T_obs, H, W, 3]   history/当前帧
+future_frames [V, T_fut, …]      未来帧（WAM 的视频目标）
+actions [H, D] / state [D]
+is_pad_action [H], is_pad_video [T_fut], action_dim_mask [D]
+has_action: bool                 # 人类视频 = False → 关 action loss，保留 video loss（DreamZero cotrain 做法）
+embodiment_id, instruction, episode_id, frame_index   # provenance，用于干预实验（如 shuffle future）
+</code></pre></div>
+<p><strong>Mixture 与 sampler</strong>：
+- 权重 <code>w_d = mix_ratio_d × len_d^α</code>（GR00T）。
+- 全局索引 = (dataset, episode, anchor_frame)，由 <code>(seed, epoch)</code> 决定的置换；resume 状态只有 <code>(epoch, offset)</code>，套 <code>StatefulDataLoader</code>；拓扑（world size）变化时显式报错或重分片（LeRobot 做法）。
+- 每 rank 取互斥分片；数据 shuffle seed 全局一致，而噪声 / timestep RNG 按 <code>(seed, rank, step)</code> 派生。</p>
+<p><strong>Norm stats</strong>：按 embodiment 计算，默认 q01/q99，用直方图存储（可正确合并，避免 LeRobot "分位数取 min/max 包络" 的问题）；<strong>绝不写回数据集目录</strong>（InternVLA-M1 / GR00T / StarVLA 都这样做过）；只存进 run 目录与 ckpt，带数据指纹。附一个 <code>actionkit stats check</code> 工具（openpi #1025 的提议）。</p>
+<p><strong>视频解码</strong>：torchcodec CPU 解码在 dataloader worker 里，批量 <code>get_frames_at</code>、decoder LRU 缓存、解码时 resize。训练副本重编码为短 GOP、无 B 帧、H.264（A100 NVDEC 不支持 AV1，torchcodec #1609）。</p>
+<p><strong>缓存</strong>：
+- Text embedding：<strong>默认缓存</strong>，按 instruction 字符串去重（FastWAM 报告在线 T5 约损失 10% 吞吐）。
+- VAE latent：<strong>可选的版本化派生缓存</strong>，key = (数据 revision, VAE hash, 分辨率, fps, clip 长度, 视角布局)，Parquet/Lance 分片，记录 frame id。<strong>消融默认在线编码</strong>（缓存会冻结裁剪/fps/增广/VAE 版本）；预训练阶段再开缓存。缺失 latent 直接报错（LingBot-VA 会静默跳过）。
+- 估算：Wan2.2 VAE 相对 uint8 RGB 压缩 ~32×；256² @15fps 约 330 GB / 1000 小时 / 每个相机。</p>
+<hr />
+<h2>4. 模型层</h2>
+<h3>4.1 Stream 与 block 协议</h3>
+<p>借鉴 OpenWAM-Official 的 <code>mot_driver.py</code>：每个 stream 实现</p>
+<div class="cw"><pre><code class="language-python">class Stream(Protocol):
+    def prepare(self, batch, t) -&gt; StreamState            # embed tokens、timestep、RoPE
+    def pre_attn(self, l, state) -&gt; QKV                   # 第 l 层 attention 之前（AdaLN、QKV 投影到共享空间）
+    def post_attn(self, l, state, attn_out) -&gt; StreamState  # 输出投影、cross-attn(text/proprio)、FFN
+    def finalize(self, state) -&gt; Prediction               # velocity head
+</code></pre></div>
+<p>Composer 只负责在每层把各流的 QKV 拼起来、按 visibility 做一次 attention、再分回去；<strong>composer 无参数</strong>，所有容量都在 stream 里。这样一套代码覆盖：</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>族</th>
+<th>变体</th>
+<th>代表</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>single</td>
+<td>vanilla / moe-FFN</td>
+<td>DreamZero、Cosmos Policy</td>
+</tr>
+<tr>
+<td>dual</td>
+<td>joint-self-attn（MoT）/ cross-attn / cross-attn-detached / IDM（两阶段）</td>
+<td>Fast-WAM、LingBot-VA、OpenWAM</td>
+</tr>
+<tr>
+<td>tri</td>
+<td>+ VLM 只读尾部</td>
+<td>Motus</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li>VideoStream 首批：Wan2.2-TI2V-5B（vendor DiffSynth/Wan 的 Apache 代码，<strong>加前向等价测试</strong>）、Wan2.1-I2V-14B；之后 Cosmos-Predict2.5。</li>
+<li>ActionStream：宽度可配置（768 / 1024），层数与视频流配对，支持 "bridge 层子集"（Faster-WAM 只在 8/30 层交互、SparseMoT）。初始化：从视频权重插值 + 方差缩放（Fast-WAM / LingBot-VA，随机初始化不稳定）。</li>
+<li>权重命名稳定且与上游兼容，方便加载 FastWAM / OpenWAM 发布的 ckpt 做对照。</li>
+</ul>
+<h3>4.2 可见性（Visibility）——一个声明，两种执行</h3>
+<p>借鉴 Stanford OpenWAM 的 <code>chunked_attention_visibility.py</code>（只借思路，AGPL 不抄代码）、OpenWAM-Official <code>mask_modes.py</code>、openpi <code>mask_ar</code>：</p>
+<ul>
+<li>序列由<strong>有名 token 组</strong>构成：<code>text?</code>、<code>obs_clean</code>、<code>history</code>、<code>future_video</code>、<code>action</code>、<code>registers</code>（placebo 槽位）、<code>vlm?</code>。</li>
+<li><code>VisibilitySpec</code> 是 token 组之间的布尔关系 + 组内模式（bidirectional / causal / chunk-causal / first-frame-causal）+ padding 规则。</li>
+<li>编译成两种执行形态：</li>
+<li>训练：FlexAttention <code>BlockMask</code>（按形状 bucket 缓存），不再退化到 dense mask + SDPA（OpenWAM / FastWAM / GigaWorld 的 OOM 根源之一）。</li>
+<li>推理：<strong>剪枝图</strong>——action 不可达的 token 直接不计算；若剪枝不合法（如 video 能看 action，future 依赖 action），直接拒绝。</li>
+<li>预置 mode：<code>isolated</code> / <code>action_sees_video</code> / <code>video_sees_action</code> / <code>mutual</code>，以及 "padding 永远不可见"、"clean 首帧只看自己"。</li>
+<li><strong>每个 mode 都有扰动单测</strong>：改动不可见 token，被保护 token 的输出必须 bitwise 不变（这是验证 "mask 不漏" 的唯一可靠办法）。</li>
+</ul>
+<h3>4.3 训练时的随机可见性</h3>
+<p>借鉴 FastWAM Optional-IDM（每样本 p=0.5 切换）与 Flex-π（随机可见性 dropout）：
+- <code>visibility_dropout</code>：每样本以概率 p 让 action 看不到 future（或只看到 pure-noise future），其余流照常监督。
+- 目的：<strong>一个 checkpoint 让所有测试时干预臂都是 in-distribution</strong>，否则 "删 future 掉点" 无法与 "分布外" 区分。
+- 随机硬币从 rank 0 广播，避免 FSDP 各 rank 走不同分支导致 hang（Stanford OpenWAM 的做法）。</p>
+<hr />
+<h2>5. Flow matching 层</h2>
+<p>借鉴 LeRobot <code>common/flow_matching.py</code>：</p>
+<ul>
+<li><code>FlowConvention</code>：显式声明 t=0 是噪声还是数据、velocity 目标方向、shift。<strong>全仓库只有这一处定义</strong>（调研中 LingBot / OpenWAM / FastWAM / Motus 的 t 约定和 shift 处理各不相同，且出过训练/推理 shift 不一致的 bug）。</li>
+<li><strong>每流独立 time sampler</strong>：<code>independent</code>（覆盖整个 (t_v, t_a) 平面，OpenWAM）、<code>tied</code>、<code>pinned</code>（UWM 推理模式）、<code>mixture</code>（如 Simple-WAM：50% 样本 future 固定 pure-noise 且 loss 权重非零——修 Faster-WAM "测试在 σ=1 而训练 σ=1 处 video loss 权重为 0" 的问题）。每流各自 shift，绝不共享一个全局 <code>sigma_shift</code>。</li>
+<li>History 噪声增广（LingBot-VA，p=0.5，s∈[0.5,1]）作为配置项，支持 "喂回部分去噪的 future"。</li>
+<li>Loss：<code>λ_v·L_video + λ_a·L_action (+ λ_fdm·L_fdm)</code>，所有 mask 生效；记录每流、每 timestep bucket 的 loss。</li>
+<li>Solver：Euler / Heun；<strong>2-D 推理 schedule</strong> = (t_v, t_a) 平面上的一条路径（OpenWAM <code>deploy/denoise_schedule.py</code> 的 sync / variance-shift / linear-offset 族），外加 "video 固定在某 t"。</li>
+<li>训练时 text dropout（若推理用 CFG 必须有；DreamZero、LeRobot LingBot port 推理用 CFG 而训练没 dropout）。</li>
+<li>"一次 backbone、多次 action 噪声采样"（InternVLA-M1、VLA Foundry <code>num_action_head_repeats</code>）作为省算力选项，对视频 backbone 尤其划算。</li>
+</ul>
+<hr />
+<h2>6. ★ 测试时干预（interventions）——本项目的核心仪器</h2>
+<p>统一接口：<code>policy.predict(obs, intervention=FutureIntervention(...))</code>，intervention 的全部参数写入结果 JSON。</p>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>臂</th>
+<th>名称</th>
+<th>含义</th>
+<th>回答的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>a</td>
+<td><code>DELETE</code></td>
+<td>future token 不存在（剪枝图）</td>
+<td>纯 representation（Fast-WAM）</td>
+</tr>
+<tr>
+<td>b</td>
+<td><code>NOISE_PINNED</code></td>
+<td>future 槽位存在但固定 pure noise，单次前向</td>
+<td>"准备未来"（Faster-WAM / Simple-WAM / GE-Act 的真实做法）</td>
+</tr>
+<tr>
+<td>c</td>
+<td><code>PARTIAL(k)</code></td>
+<td>future 去噪 k/N 步（k=1…N）</td>
+<td>想象质量 vs 收益的剂量曲线</td>
+</tr>
+<tr>
+<td>d</td>
+<td><code>CORRUPT / SHUFFLE</code></td>
+<td>future 换成别的 episode 的 / 加噪 / 时间打乱</td>
+<td>action 是否<strong>因果地使用</strong>了 future 内容</td>
+</tr>
+<tr>
+<td>e</td>
+<td><code>ORACLE</code></td>
+<td>真实未来 latent（离线评测可用）</td>
+<td>imagination 的上界</td>
+</tr>
+<tr>
+<td>f</td>
+<td><code>PLACEBO_REGISTERS</code></td>
+<td>与 future 同数量的可学 register token</td>
+<td>区分 "多了 token/计算" 与 "多了未来信息"</td>
+</tr>
+</tbody>
+</table></div>
+<p>关键点：
+- (a) 与 (b) <strong>不等价</strong>：位置编码、计算量、backbone 先验都不同，必须分开测。
+- 每个臂都同时报告：成功率、动作敏感度 <code>‖a_arm − a_full‖</code>（离线、可大批量算）、延迟。
+- 只有在 §4.3 随机可见性训练过的 ckpt 上，(a)(b) 才是 in-distribution；结果 JSON 记录 ckpt 的训练可见性分布，分析脚本对不匹配的组合报警。
+- 预测时长（future horizon）是显式扫描维度：FastWAM 只有 2 个未来 latent 帧对 32 个 action、OpenWAM 是 3，太短可能本身就限制了 imagination 的作用。</p>
+<p><code>probes/</code>：在 <code>encode_prefix</code> 的各层表征上做 linear probe（物体位姿、接触、未来位移、任务阶段），比较有/无 video loss、不同 mask 下表征编码了什么——这是 "作用于 representation" 的正面证据，而不是只靠成功率差的反证。</p>
+<hr />
+<h2>7. Policy 接口（eval / serve / RL 共用）</h2>
+<p>综合 RLinf <code>base_policy.py</code>、openpi、LeRobot <code>PolicyOutput</code>：</p>
+<div class="cw"><pre><code class="language-python">class Policy(Protocol):
+    spec: PolicySpec                     # action/obs spec、chunk 大小、控制频率、相机顺序 → 握手时下发
+    def encode_prefix(self, obs) -&gt; PrefixCache                       # 当前帧 + 文本 + proprio（可被多次 denoise 复用）
+    def denoise_step(self, cache, x_t: StreamTensors, t: StreamTimes) -&gt; StreamVelocities
+    def predict_action_batch(self, obs, *, intervention=None, schedule=None, seed=None
+                             ) -&gt; tuple[Actions, Aux]                  # actions 已反归一化到物理单位
+    # Aux.forward_inputs：完整去噪链 x_K…x_0、每步噪声水平、是否随机步、seed → RL 的 replay 记录
+    def sampler_step(self, x_t, t, cond) -&gt; tuple[Mean, Std]          # ODE/SDE 变体，供 RL 算 per-step per-dim log-prob
+    def evaluate(self, forward_inputs) -&gt; dict                         # logprob / entropy / value，与 rollout 数值一致（单测保证）
+</code></pre></div>
+<ul>
+<li>"跳过视频去噪" 开关 = 干预臂 (a)/(b)，同时也是 RL rollout 省算力的开关。</li>
+<li>调研发现<strong>开源生态里还没有对 WAM 做 RL 的</strong>：RLinf 包了 FastWAM / DreamZero / Cosmos3 但只用于 eval/SFT，RL 前向直接报错或 logprob 为 0（<code>fastwam_policy.py:514</code>、<code>dreamzero_policy.py:296</code>），OpenWAM 集成 PR 卡住（#1592）。接口按上面设计，未来可以直接给 RLinf 当插件（<code>RLINF_EXT_MODULE</code>），不让它重写我们的模型（重写导致 GELU exact/tanh 漂移，RLinf #1725）。</li>
+<li>RL 数值规范预先写进接口约定：per-step log-prob <strong>求和</strong>而非平均（RLinf #1804）、action expert 用 fp32 master weights（#1649）、FSDP2 下梯度裁剪必须生效（#1691）。</li>
+</ul>
+<hr />
+<h2>8. 训练 infra</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>项</th>
+<th>选择</th>
+<th>理由 / 来源</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>并行</td>
+<td><strong>FSDP2</strong> <code>fully_shard</code> per block；跨机 HSDP (replicate × shard=8)；DDP 用于小模型</td>
+<td>与 compile / DCP / 分片 EMA 组合好；DeepSpeed ZeRO-3 有 Wan shape bug（DiffSynth #687 #711）。Strategy 接口统一封装（wall-x）</td>
+</tr>
+<tr>
+<td>精度</td>
+<td>bf16 参数、fp32 梯度 reduce、norm 保持 fp32；action expert 可选 fp32</td>
+<td>LingBot-VLA、RLinf #1649</td>
+</tr>
+<tr>
+<td>加载</td>
+<td>meta device 构建 + 流式加载 HF 权重到分片</td>
+<td>torchtitan / FastVideo <code>fsdp_load.py</code></td>
+</tr>
+<tr>
+<td>Attention</td>
+<td>FlexAttention（任意 WAM mask），dense 段可选 FA3/cuDNN</td>
+<td>现有 WAM repo 多为 dense mask + SDPA，丢失 flash kernel</td>
+</tr>
+<tr>
+<td>显存</td>
+<td>per-block activation checkpoint（默认全量，可选只存 attention 输出）</td>
+<td>FastVideo、Cosmos</td>
+</tr>
+<tr>
+<td>Compile</td>
+<td>按 block <code>fullgraph=True</code>，按 token 数 bucket</td>
+<td>Open-Sora / FastVideo</td>
+</tr>
+<tr>
+<td>序列并行</td>
+<td>Ulysses，默认关；仅 14B 省显存用；度数需整除各流 head 数（2/4/8）；<strong>必须过 SP=1 vs SP=2 loss/grad 对齐测试</strong></td>
+<td>VeOmni #420 Wan SP 梯度 bug；FastVideo #1950 只切 attention 不省显存</td>
+</tr>
+<tr>
+<td>EMA</td>
+<td>fp32、分片、随 DCP 保存</td>
+<td>torchtitan <code>optim/ema.py</code></td>
+</tr>
+<tr>
+<td>Checkpoint</td>
+<td>异步 DCP：model/optim/sched/EMA/dataloader；DCP 完成后写每 rank RNG，再写 <code>.complete</code>；另有导出 bf16 safetensors + processor 的脚本</td>
+<td>FastVideo <code>checkpoint.py</code></td>
+</tr>
+<tr>
+<td>优化</td>
+<td>AdamW（可选 Muon）、正确的梯度累积（<code>zero_grad</code> 在累积外，StarVLA #395）、梯度裁剪必开</td>
+<td></td>
+</tr>
+<tr>
+<td>指标</td>
+<td>每流 loss、按 timestep bucket 的 loss、grad norm（分流）、吞吐、按 mask 计 attention FLOPs 的 MFU</td>
+<td>FastVideo <code>performance.py</code></td>
+</tr>
+<tr>
+<td>日志</td>
+<td>logger 抽象：wandb + 本地 jsonl</td>
+<td></td>
+</tr>
+<tr>
+<td>环境</td>
+<td>uv lockfile；每个 sim 单独 Docker 镜像（digest 固定）</td>
+<td>vla-eval 用 <code>:latest</code> 未记录 digest 的反例</td>
+</tr>
+</tbody>
+</table></div>
+<p>不选的方案：直接基于 DiffSynth 训练（resume 只存权重、无 EMA、无训练时 SP，仅作为 Wan 参考实现）；整体采用 FastVideo <code>train/</code>（覆盖 ~80% 但与 Wan 强耦合、依赖重）——<strong>可以作为 infra 参考实现与对照</strong>。</p>
+<hr />
+<h2>9. 评测</h2>
+<ul>
+<li><strong>Runner 直接接 allenai vla-evaluation-harness</strong>：每 benchmark 固定 Docker、websocket+msgpack、capability 协商、<code>DimSpec</code> 声明捕获动作约定不匹配；已集成 FastWAM 与 LingBot-VA；单 H100 18 分钟跑 2000 个 LIBERO episode。我们只实现它的 server 协议，另外暴露 openpi 兼容端点用于真机 / RoboArena。</li>
+<li><strong>协议 preset</strong>（命名、版本化）：<code>robotwin2.full</code>、<code>robotwin2.clean2random</code>、<code>libero.std500</code>、<code>libero_plus</code>、<code>simplerenv.visual_matching</code> 等；preset 固定 seed 列表、步数上限、指令划分、训练数据 regime。Clean2Random 与 Full 绝不混报。</li>
+<li><strong>Server 端</strong>返回物理单位的完整 chunk + 元数据（旋转格式、夹爪约定、控制频率）；client 配置决定执行方式（replan 步数、ensembling、RTC）。每帧都发给 server（RoboTwin <code>update_obs</code> 模式），支持流式 WAM 保持状态。</li>
+<li><strong>统计</strong>：Wilson 区间；共享 seed 列表上的配对 McNemar；头条结论 ≥3 个训练 seed。参考：90% 成功率下 500 episode 的 ±2.6pp；95% 置信检出 2pp 提升需每臂 ~1860 episode。必要时用 VLA Foundry 的序贯检验节省 rollout。</li>
+<li><strong>同时报告同步与带延迟（live / 模拟延迟）成功率</strong>——同步评测掩盖了 WAM 延迟（DreamZero H100 约 3s/chunk）。</li>
+<li>渲染与推理放不同 GPU（共享会非确定性崩溃）。</li>
+<li>维护一份 <strong>reproduction ledger</strong>：我们复现的 FastWAM / OpenWAM / LingBot-VA 数字 vs 论文数字（vla-eval 做法）。</li>
+</ul>
+<hr />
+<h2>10. 配置与实验管理</h2>
+<ul>
+<li><strong>类型化 dataclass 配方 + 薄 tyro CLI 叶子覆盖</strong>（openpi <code>overridable_config_cli</code> 风格）。配方是 Python 函数，实验 = 一个注册名 + 少量覆盖。</li>
+<li>选择理由：比 Hydra（FastWAM / OpenWAM / Cosmos 在用）更可复现、类型安全；代价是 sweep 便利性略差 → 用 Python sweep 文件生成配方列表来补。</li>
+<li>每个 run 保存：完全解析的 config、git SHA、lockfile hash、数据指纹、环境信息。</li>
+<li><strong>配置消费检查</strong>：构建完成后检查每个字段都被读取过，否则报错（直接针对 GR00T / StarVLA 的死配置项问题）。</li>
+<li>调试模式：dry-run（1 步不保存）、截断数据集、overfit-N（GalaxeaVLA）。</li>
+</ul>
+<hr />
+<h2>11. 测试与 CI（核心，不是可选项）</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>测试</th>
+<th>内容</th>
+<th>来源</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>前向等价</td>
+<td>VideoStream 与上游 Wan（DiffSynth / 官方）在固定输入下输出一致</td>
+<td>—</td>
+</tr>
+<tr>
+<td>参考实现对齐</td>
+<td>用我们的组合重现 FastWAM-uncond / Joint / IDM 与 OpenWAM dual-joint，加载其发布 ckpt，动作输出对齐</td>
+<td>OpenWAM 对 FastWAM 的等价测试</td>
+</tr>
+<tr>
+<td>Mask 扰动</td>
+<td>每个 visibility mode：改不可见 token，受保护输出 bitwise 不变；padding 不可见</td>
+<td>—</td>
+</tr>
+<tr>
+<td>剪枝等价</td>
+<td><code>DELETE</code> 剪枝图 ≡ 全图 + 对应 mask（在合法情形下）；FastWAM <code>infer_joint</code> 式自检</td>
+<td>FastWAM</td>
+</tr>
+<tr>
+<td>Train/eval/serve 一致</td>
+<td>真实 batch 过三条预处理路径，形状、值、mask、prompt 完全一致</td>
+<td>GalaxeaVLA <code>test_train_eval_serve_consistency.py</code></td>
+</tr>
+<tr>
+<td>Resume</td>
+<td>tiny 模型 train→save→resume，loss 与不中断 bitwise 一致</td>
+<td>扩展 openpi <code>train_test.py</code></td>
+</tr>
+<tr>
+<td>并行布局对齐</td>
+<td>DDP vs FSDP2 vs SP=2 的 loss / grad norm 对齐（fake process group 单卡 CI）</td>
+<td>torchtitan <code>loss_compare.py</code></td>
+</tr>
+<tr>
+<td>Golden 输出</td>
+<td>发布 ckpt 的固定输入动作输出（x86 CPU）</td>
+<td>LeRobot <code>test_backward_compatibility</code></td>
+</tr>
+<tr>
+<td>数据 golden</td>
+<td>固定 episode 的帧索引、动作、mask、norm 结果</td>
+<td>—</td>
+</tr>
+<tr>
+<td>RL 数值</td>
+<td><code>evaluate(forward_inputs)</code> 与 rollout logprob 一致</td>
+<td>RLinf 教训</td>
+</tr>
+<tr>
+<td>Eval smoke</td>
+<td>1 task × 2 episode 端到端</td>
+<td>—</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>12. 关键决策：从零写 vs fork</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>方案</th>
+<th>优点</th>
+<th>缺点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A. Fork OpenWAM-Official（Apache）</td>
+<td>已有可组合架构、4 种 mask、2-D schedule、8 个 eval suite、与 FastWAM 对齐的测试、发布 ckpt 和数据</td>
+<td>DeepSpeed ZeRO-2 + dense mask（任何 mask 都退回 SDPA）、在线 VAE/T5、padding 可见、部署隐藏默认、Hydra；这些都是横切问题，改起来接近重写</td>
+</tr>
+<tr>
+<td>B. <strong>新 repo，自己的核心 + vendor 模型定义（推荐）</strong></td>
+<td>横切的正确性（visibility、FSDP2+Flex、exact resume、fail-loud、干预 API）从第一天就对</td>
+<td>前期工作量大；需要靠参考对齐测试建立信任</td>
+</tr>
+<tr>
+<td>C. 基于 LeRobot / FastVideo</td>
+<td>生态 / infra 成熟</td>
+<td>LeRobot 的 2k 行 modeling 文件 + forward/loss 耦合不适合消融；FastVideo 与 Wan 强耦合</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>推荐 B</strong>：自写 data / visibility / flow / interventions / trainer / policy；vendor Wan（DiffSynth 的 Apache 代码）与 Cosmos 的模型定义；把 <strong>OpenWAM-Official 和 FastWAM 当作参考实现</strong>，第一个里程碑就是在我们的框架里数值对齐它们并复现其报告数字。这样既不背它们的 infra 债，又有可信的起点。</p>
+<hr />
+<h2>13. 路线图</h2>
+<div class="tw"><table>
+<thead>
+<tr>
+<th>里程碑</th>
+<th>内容</th>
+<th>验收</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>M0 骨架</strong>（~2 周）</td>
+<td>包结构、配方 + tyro、EmbodimentSpec、LeRobot-v3 reader、LIBERO / RoboTwin2 转换、Wan2.2-5B VideoStream、tiny 模型 CI</td>
+<td>前向等价测试、数据 golden、resume bitwise 测试通过</td>
+</tr>
+<tr>
+<td><strong>M1 复现</strong>（~3–4 周）</td>
+<td>dual-joint MoT、Visibility→FlexAttention、FlowConvention、FSDP2、DCP、EMA；FastWAM / OpenWAM ckpt 加载对齐</td>
+<td>加载其 ckpt 动作对齐；从头训练在 LIBERO / RoboTwin-Full 上落在报告值误差内（注意 FastWAM #65：global batch 256 失败，需 1024）</td>
+</tr>
+<tr>
+<td><strong>M2 仪器</strong></td>
+<td>vla-eval 集成、协议 preset、统计、ledger；干预臂 a–f；随机可见性训练；probes</td>
+<td>所有臂在同一 ckpt 上可跑；剪枝等价与 mask 扰动测试通过</td>
+</tr>
+<tr>
+<td><strong>M3 第一项研究</strong></td>
+<td>2×2（训练有/无 video loss × 测试有/无 future）+ 干预臂，ID（RoboTwin-Full、LIBERO）vs OOD（Clean2Random、LIBERO-Plus），扫 future horizon，≥3 seed</td>
+<td>带置信区间的结论 + probe 证据</td>
+</tr>
+<tr>
+<td><strong>M4 规模化</strong></td>
+<td>latent cache、HSDP、14B + Ulysses、人类视频 co-training（<code>has_action=False</code>）、RL 接口对接 RLinf</td>
+<td>多机吞吐 / MFU 报告；SP 对齐测试</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>14. 待团队拍板的问题</h2>
+<ol>
+<li><strong>方案 A/B/C</strong>（推荐 B）。</li>
+<li><strong>首批 VideoStream</strong>：只做 Wan2.2-5B，还是同时做 Cosmos-Predict2.5 / Wan2.1-14B？（OpenWAM 显示 14B 比 5B 高 1.4 分但约 3× 参数）</li>
+<li><strong>算力预算</strong>：决定 M1 是 "加载发布 ckpt 对齐" 为主，还是必须从头复现（FastWAM 从头复现需 ~64×H20 × 50h）。</li>
+<li><strong>是否纳入 VLA 基线</strong>（如 π0.5 / StarVLA 式 VLM backbone）作为同框架对照——OpenWAM 发现 "ID 上 WAM 更好、OOD 上 VLA 更好"，这对我们的核心问题是重要对照组。</li>
+<li>包名与 license（建议 Apache-2.0）。</li>
+</ol></main></body></html>
