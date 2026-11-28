@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.pyright/
+*.egg-info/
+/build/
+/dist/
+.DS_Store
+# Data, weights, reference checkouts and run outputs (README, "Layout")
+/data/
+/models/
+/third_party/
+/runs/
+# Claude Code: its state, and local notes (CLAUDE.local.md)
+/claude/
+/CLAUDE.local.md
