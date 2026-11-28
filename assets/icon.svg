@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="22 22 116 116" width="512" height="512" role="img" aria-label="OpenRAM"><rect x="22" y="22" width="116" height="116" rx="30" fill="#0a0a0a"/><g transform="translate(14 8) scale(0.84)"><rect x="30" y="124" width="52" height="10" rx="4" fill="#ffffff"/>
+<path d="M 56 124 V 104 L 74 56 L 112 80" fill="none" stroke="#ffffff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="56" cy="104" r="11" fill="#ffffff"/><circle cx="74" cy="56" r="9" fill="#0a0a0a" stroke="#ffffff" stroke-width="6"/>
+<path d="M 116.3 95.7 L 106.1 89.3 L 117.9 70.7 L 128.1 77.1" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="124.5" cy="88" r="5" fill="#2f5bff"/></g></svg>
