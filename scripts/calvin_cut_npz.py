@@ -50,7 +50,10 @@ def main() -> None:
     boxes = json.loads(boxes_file.read_text())
     (dst / "lang_annotations").mkdir(parents=True, exist_ok=True)
     shutil.copy2(src / "lang_annotations/auto_lang_ann.npy", dst / "lang_annotations/auto_lang_ann.npy")
-    shutil.copy2(boxes_file, dst.parent / boxes_file.name)
+    copy = dst.parent / boxes_file.name
+    if not (copy.exists() and copy.samefile(boxes_file)):
+        shutil.copy2(boxes_file, copy)
+    status.parent.mkdir(parents=True, exist_ok=True)
     todo = frames(src, boxes)
     jobs = [(src / f"episode_{f:07d}.npz", dst / f"episode_{f:07d}.npz") for f in todo]
     t0, done = time.time(), 0

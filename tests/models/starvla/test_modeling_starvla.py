@@ -130,7 +130,7 @@ def test_postprocess_is_the_reference_client(tmp_path):
     x = torch.tensor([[[-1.5, -0.25, 0.0, 0.5, 0.75, 1.5, 0.49], [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.5]]])
     want = torch.tensor([[[-2.0, -0.5, 0.0, 1.0, 1.5, 2.0, 0.0],
                           [np.float32(0.1) * 2, np.float32(0.2) * 2, np.float32(0.3) * 2, np.float32(0.4) * 2, 1.0,
-                           np.float32(0.6) * 2, 1.0]]])  # fmt: skip
+                           np.float32(0.6) * 2, 1.0]]], dtype=torch.float32)  # fmt: skip
     torch.testing.assert_close(processor.postprocess_actions(x, []), want, rtol=0, atol=2e-7)
 
 

@@ -1,7 +1,7 @@
 """π0.5 on LIBERO (4 suites jointly): openpi's `pi05_libero` training config, with the JAX trainer's semantics
 (docs/models/pi05.md, "Training recipe").
 
-    torchrun --nproc-per-node 4 -m openram.trainer recipes/pi05_libero.py output_dir=$HOME/openram/runs/<exp>
+    torchrun --nproc-per-node 8 -m openram.trainer recipes/pi05_libero.py output_dir=$HOME/openram/runs/<exp>
 
 From `pi05_base` (openpi's float32 PyTorch conversion), every parameter trained: global batch 256, 30,000 steps,
 AdamW (b1 0.9, b2 0.95, eps 1e-8, weight decay 1e-10 on every parameter), gradient clipping at global norm 1.0, LR

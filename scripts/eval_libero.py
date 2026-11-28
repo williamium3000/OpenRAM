@@ -281,6 +281,7 @@ def main() -> None:
         ap.error("--model fast_wam needs --sigma-shift")
     args.num_trials = args.num_trials or (1 if args.libero_plus else 50)
     args.sim_env = args.sim_env or SIM_ENVS[args.model] + ("_plus" if args.libero_plus else "")
+    os.environ.setdefault("MUJOCO_GL", "egl")  # the simulator workers (which inherit it) render on the GPU
     args.replan_steps = args.replan_steps or REPLAN[args.model]
     explicit = (args.seed, args.num_steps_wait, args.max_steps)
     if args.preset in ("openpi", "vla0"):

@@ -119,6 +119,7 @@ def main() -> None:
     ap.add_argument("--windows", type=int, nargs="+", help="a subset of the language windows (default: all)")
     ap.add_argument("--batch", type=int, default=64)
     args = ap.parse_args()
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = False, True
     ann = np.load(args.split / "lang_annotations/auto_lang_ann.npy", allow_pickle=True).item()
     windows = [(i, ann["language"]["task"][i], tuple(ann["info"]["indx"][i])) for i in range(len(ann["info"]["indx"]))]
