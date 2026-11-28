@@ -14,3 +14,9 @@ __pycache__/
 /checkpoints/
 /data/
 .DS_Store
+# Local-only: server notes and the GPU queue of our servers (host names stay out of the repository).
+/CLAUDE.local.md
+/scripts/gpu_queue.sh
+/scripts/gpu_jobs.txt
+/scripts/pi05_queue.sh
+/scripts/reconvla_queue.sh
