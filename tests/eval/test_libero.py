@@ -3,11 +3,12 @@
 import json
 import sys
 
+import pytest
 import torch
 from torch import nn
 
-from actionkit.eval import libero
-from actionkit.outputs import ActionOutput
+from openram.eval import libero
+from openram.outputs import ActionOutput
 
 
 class ScriptedProcessor:
@@ -28,12 +29,26 @@ class ScriptedPolicy(nn.Module):
         self.p = nn.Parameter(torch.zeros(()))
         self.batch_sizes, self.seeds = [], []
 
-    def predict_action(self, inputs, *, generator):
+    def init_state(self, batch_size):
+        return None
+
+    def predict_action(self, inputs, *, state=None, generator):
         self.batch_sizes.append(len(inputs["go"]))
         self.seeds.append(generator.initial_seed())
         actions = torch.zeros(len(inputs["go"]), 32, 7)
         actions[..., 0] = 0.25 * inputs["go"][:, None]
-        return ActionOutput(actions=actions)
+        return ActionOutput(actions=actions, state=None if state is None else state + 1)
+
+
+class StatefulPolicy(ScriptedPolicy):
+    """Counts its calls per episode in the state."""
+
+    def init_state(self, batch_size):
+        return 0
+
+    def predict_action(self, inputs, *, state=None, generator):
+        self.states = [*getattr(self, "states", []), state]
+        return super().predict_action(inputs, state=state, generator=generator)
 
 
 def test_evaluate(tmp_path, monkeypatch):
@@ -74,6 +89,57 @@ def test_evaluate(tmp_path, monkeypatch):
     assert set(policy.batch_sizes) == {1} and set(policy.seeds) == {42}  # one observation per call, as the reference
     # one chunk per successful episode; the stuck task runs its 25 policy steps in 3 chunks of up to 10
     assert len(policy.batch_sizes) == 2 * 1 + 2 * 3 + 2 * 1
+
+
+def test_evaluate_env_and_policy_settings(tmp_path, monkeypatch):
+    """Non-default settings (openpi's: 10 no-op steps, its max steps, raw actions sent as plain floats)."""
+    monkeypatch.setattr(libero, "WORKER_MODULE", "tests.eval.fake_libero_worker")
+    result = libero.evaluate(
+        ScriptedPolicy(), ScriptedProcessor(), tasks=[("libero_goal", 1)], num_trials=1, seed=7, replan_steps=5,
+        image_size=(8, 8), num_workers=1, python=sys.executable, run_dir=tmp_path, params={}, num_steps_wait=10,
+        max_steps={"libero_goal": 12}, raw_actions=True,
+    )  # fmt: skip
+    assert result["config"]["num_steps_wait"] == 10 and result["config"]["max_steps"] == {"libero_goal": 12}
+    lines = [json.loads(x) for x in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [(e["success"], e["steps"]) for e in lines] == [(False, 12)]  # task 1 stands still until max steps
+
+
+def test_evaluate_policy_state_and_fresh_envs(tmp_path, monkeypatch):
+    """A stateful policy starts every episode from `init_state`; `episodes_per_env` re-makes the env (here before every
+    episode) without changing the episodes run."""
+    monkeypatch.setattr(libero, "WORKER_MODULE", "tests.eval.fake_libero_worker")
+    policy = StatefulPolicy()
+    result = libero.evaluate(
+        policy, ScriptedProcessor(), tasks=[("libero_goal", 0)], num_trials=3, seed=7, replan_steps=1,
+        image_size=(8, 8), num_workers=1, python=sys.executable, run_dir=tmp_path, params={}, episodes_per_env=1,
+    )  # fmt: skip
+    assert result["config"]["episodes_per_env"] == 1
+    assert [(t["successes"], t["episodes"]) for t in result["tasks"]] == [(3, 3)]
+    assert policy.states == [0, 1, 2, 3] * 3  # 4 one-step calls per episode, the state reset at each episode
+
+
+class NoisePolicy(ScriptedPolicy):
+    """Records each call's first noise draw."""
+
+    def predict_action(self, inputs, *, state=None, generator):
+        self.draws = [*getattr(self, "draws", []), torch.rand((), generator=generator).item()]
+        return super().predict_action(inputs, state=state, generator=generator)
+
+
+@pytest.mark.parametrize("per_episode", [False, True])
+def test_evaluate_noise(tmp_path, monkeypatch, per_episode):
+    """Default: a fresh generator per call (the WAM references); `noise_per_episode`: one per episode, seeded at its
+    start and advancing over its calls (openpi draws fresh noise per call)."""
+    monkeypatch.setattr(libero, "WORKER_MODULE", "tests.eval.fake_libero_worker")
+    policy = NoisePolicy()
+    libero.evaluate(
+        policy, ScriptedProcessor(), tasks=[("libero_goal", 0)], num_trials=2, seed=7, replan_steps=1,
+        image_size=(8, 8), num_workers=1, python=sys.executable, run_dir=tmp_path, params={},
+        noise_per_episode=per_episode,
+    )  # fmt: skip
+    episode = policy.draws[:4]
+    assert policy.draws == episode * 2  # 4 one-step calls per episode, the same in both
+    assert len(set(episode)) == (4 if per_episode else 1)
 
 
 def test_summarize_without_categories():

@@ -1,8 +1,8 @@
-"""FastWAM inference parity: reference FastWAM vs actionkit `FastWAMCore` on a released checkpoint, stage by stage.
+"""FastWAM inference parity: reference FastWAM vs openram `FastWAMCore` on a released checkpoint, stage by stage.
 
-Runs on the server in the `fastwam_ref` env, where both `fastwam` and `actionkit` import:
-  python scripts/parity/fast_wam.py --inputs ~/actionkit/runs/parity/libero_inputs.pt \
-      --task libero_uncond_2cam224_1e-4 --ckpt ~/actionkit/models/yuanty/fastwam/libero_uncond_2cam224.pt \
+Runs on the server in the `fastwam_ref` env, where both `fastwam` and `openram` import:
+  python scripts/parity/fast_wam.py --inputs ~/openram/runs/parity/libero_inputs.pt \
+      --task libero_uncond_2cam224_1e-4 --ckpt ~/openram/models/yuanty/fastwam/libero_uncond_2cam224.pt \
       --sigma-shift 5.0
 `--inputs` holds `image` uint8 [N, 3, 224, 448] (two cameras side by side), `state` float [N, 8], `task` list[str]
 (scripts/parity/dump_libero_inputs.py). Stages fed with the reference's own upstream tensors isolate each port:
@@ -21,11 +21,11 @@ import torch
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
-from actionkit.models.backbone.wan.text_encoder import WanTokenizer
-from actionkit.models.backbone.wan.vae import WanVAE
-from actionkit.models.fast_wam.configuration_fast_wam import FastWAMConfig
-from actionkit.models.fast_wam.convert_fast_wam_checkpoint import released_policy_state_dict
-from actionkit.models.fast_wam.modeling_fast_wam import FastWAMPolicy, mot_attention_mask
+from openram.models.backbone.wan.text_encoder import WanTokenizer
+from openram.models.backbone.wan.vae import WanVAE
+from openram.models.fast_wam.configuration_fast_wam import FastWAMConfig
+from openram.models.fast_wam.convert_fast_wam_checkpoint import released_policy_state_dict
+from openram.models.fast_wam.modeling_fast_wam import FastWAMPolicy, mot_attention_mask
 
 
 def max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -45,7 +45,9 @@ def main() -> None:
     from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
     from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
 
-    with initialize_config_dir(config_dir=f"{os.environ['AK_ROOT']}/third_party/FastWAM/configs", version_base="1.3"):
+    with initialize_config_dir(
+        config_dir=f"{os.environ['OPENRAM_ROOT']}/third_party/FastWAM/configs", version_base="1.3"
+    ):
         cfg = compose("sim_libero.yaml", overrides=[f"task={args.task}"])
     ref = instantiate(cfg.model, model_dtype=torch.bfloat16, device="cuda")
     ref.load_checkpoint(args.ckpt)

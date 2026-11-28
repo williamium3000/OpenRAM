@@ -1,6 +1,6 @@
 """FastWAM on LIBERO (4 suites, 2 cameras at 224x224): FastWAM's `libero_optional_idm_2cam224_1e-4` recipe.
 
-    torchrun --nproc-per-node 8 -m actionkit.trainer recipes/fast_wam_libero.py output_dir=$HOME/actionkit/runs/<exp>
+    torchrun --nproc-per-node 8 -m openram.trainer recipes/fast_wam_libero.py output_dir=$HOME/openram/runs/<exp>
 
 Reference: configs/task/libero_optional_idm_2cam224_1e-4.yaml on configs/train.yaml, launched by
 scripts/train_zero1.sh (accelerate + DeepSpeed ZeRO-1, bf16) on 8 GPUs. Its `max_grad_norm: 1.0` has no effect: the
@@ -18,12 +18,12 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import ConcatDataset, Dataset
 
-from actionkit.data import libero
-from actionkit.data.lerobot import LeRobotDataset
-from actionkit.data.requirements import DataRequirements
-from actionkit.models.fast_wam import FastWAMConfig, FastWAMPolicy, FastWAMProcessor
-from actionkit.models.fast_wam.convert_fast_wam_checkpoint import init_policy_from_wan, released_norm_stats
-from actionkit.trainer import TrainingArguments
+from openram.data import libero
+from openram.data.lerobot import LeRobotDataset
+from openram.data.requirements import DataRequirements
+from openram.models.fast_wam import FastWAMConfig, FastWAMPolicy, FastWAMProcessor
+from openram.models.fast_wam.convert_fast_wam_checkpoint import init_policy_from_wan, released_norm_stats
+from openram.trainer import TrainingArguments
 
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")  # the reference's order (= sample indices)
 
@@ -54,8 +54,8 @@ def build_policy(config: FastWAMConfig, models: Path) -> FastWAMPolicy:
 
 def recipe(
     output_dir: str,
-    data_dir: str = "~/actionkit/data/LIBERO-fastwam/lerobot_v30",
-    models_dir: str = "~/actionkit/models",
+    data_dir: str = "~/openram/data/LIBERO-fastwam/lerobot_v30",
+    models_dir: str = "~/openram/models",
     **overrides,
 ):
     config = FastWAMConfig()  # its defaults are this recipe (optional IDM, action_idm_prob 0.5)

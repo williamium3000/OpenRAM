@@ -1,16 +1,16 @@
-"""ImageWAM multi-step, multi-GPU training: our trainer (torchrun + FSDP2, `actionkit.trainer.train`) vs the reference
+"""ImageWAM multi-step, multi-GPU training: our trainer (torchrun + FSDP2, `openram.trainer.train`) vs the reference
 (accelerate + DeepSpeed ZeRO-1, its `Wan22Trainer` loop, task libero_flux2_klein_4b_base_imagewam), from one identical
 initial state, on the real data order with the real augmentation, for a few steps. Per step and rank it records loss
 (total / video x 0.5 / action), lr and the global grad norm; after the last step the fp32 master weights of every
 trainable parameter. (Structure: fast_wam_train_multi.py.)
 
-  init:  python image_wam_train_multi.py init <dir>        (actionkit env, 1 GPU) -> <dir>/init.pt: the recipe's
+  init:  python image_wam_train_multi.py init <dir>        (openram env, 1 GPU) -> <dir>/init.pt: the recipe's
          from-scratch init (`build_policy`: seeded default-init layers + `init_policy_from_flux2`), core, bf16
   text cache: the reference's own scripts/flux2/precompute_flux2_qwen3_embeds.py (len 512), into <dir>/qwen3_cache
   ref:   cd third_party/ImageWAM && accelerate launch --config_file scripts/accelerate_configs/accelerate_zero1_ds.yaml
          --num_processes 4 image_wam_train_multi.py ref <dir> <run> [det] [const] [grads]    (imagewam_ref env)
   ours:  torchrun --nproc-per-node 4 image_wam_train_multi.py ours <dir> <run> [det] [const] [grads] [micro2] [online]
-                                                                                           (actionkit env)
+                                                                                           (openram env)
   compare: python image_wam_train_multi.py compare <dir> <run_a> <run_b>
 Flags: det = `torch.use_deterministic_algorithms(True)`; const = lr 1e-4 from step 0 (else the real warmup + cosine
 for this batch); micro2 = 2 passes of 2 per step; online = our Qwen3 encodes the prompts (else the reference's cache is
@@ -37,9 +37,9 @@ import torch.distributed as dist
 
 STEPS, BATCH, LR = 10, 4, 1e-4
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
-DATA = Path("~/actionkit/data/LIBERO-fastwam").expanduser()
+DATA = Path("~/openram/data/LIBERO-fastwam").expanduser()
 STATS = "yuyangalin/ImageWAM-FLUX.2-4B-LIBERO/dataset_stats.json"
-MODELS = Path("~/actionkit/models").expanduser()
+MODELS = Path("~/openram/models").expanduser()
 _TO_REF = {"video_expert.": "mot.mixtures.video.transformer.", "action_expert.": "mot.mixtures.action.", "proprio_encoder.": "proprio_encoder."}  # fmt: skip
 _REF_ALIASES = ("mot.mixtures.video.double_blocks.", "mot.mixtures.video.single_blocks.")  # = transformer blocks
 
@@ -66,7 +66,7 @@ def _setup(flags: set[str]) -> None:
 
 
 def init(out: str) -> None:
-    from actionkit.models.image_wam import ImageWAMConfig
+    from openram.models.image_wam import ImageWAMConfig
 
     with torch.device("cuda"):
         policy = _recipe().build_policy(ImageWAMConfig(), MODELS)
@@ -106,7 +106,7 @@ def ref(root: str, run_name: str, *flags_list: str) -> None:
     _setup(flags)
     run = Path(root) / run_name
     register_default_resolvers()
-    third_party = f"{os.environ['AK_ROOT']}/third_party"
+    third_party = f"{os.environ['OPENRAM_ROOT']}/third_party"
     overrides = [
         "task=libero_flux2_klein_4b_base_imagewam",
         f"data.train.dataset_dirs=[{','.join(str(DATA / f'{s}_no_noops_lerobot') for s in SUITES)}]",
@@ -198,7 +198,7 @@ def ref(root: str, run_name: str, *flags_list: str) -> None:
 # Copied from scripts/parity/fast_wam_train_multi.py
 def _ref_grads(engine) -> dict[str, torch.Tensor]:
     """DeepSpeed ZeRO-1's averaged fp32 gradient partitions, gathered and split per parameter (one param group)."""
-    from actionkit.models.image_wam.convert_image_wam_checkpoint import convert_state_dict
+    from openram.models.image_wam.convert_image_wam_checkpoint import convert_state_dict
 
     zero = engine.optimizer
     (params,) = zero.bit16_groups
@@ -220,7 +220,7 @@ def _ref_masters(engine) -> dict[str, torch.Tensor]:
     """DeepSpeed's fp32 master of every trainable parameter, gathered (collective), in our core names on rank 0."""
     from deepspeed.utils import safe_get_full_fp32_param
 
-    from actionkit.models.image_wam.convert_image_wam_checkpoint import convert_state_dict
+    from openram.models.image_wam.convert_image_wam_checkpoint import convert_state_dict
 
     model = engine.module
     parts = {k: {n: safe_get_full_fp32_param(p).cpu() for n, p in getattr(model, k).named_parameters()}
@@ -231,13 +231,13 @@ def _ref_masters(engine) -> dict[str, torch.Tensor]:
 def ours(root: str, run_name: str, *flags_list: str) -> None:
     import numpy as np
 
-    import actionkit.trainer.trainer as trainer_module
-    from actionkit.models.image_wam import ImageWAMConfig, ImageWAMPolicy, ImageWAMProcessor
-    from actionkit.models.image_wam.convert_image_wam_checkpoint import (
+    import openram.trainer.trainer as trainer_module
+    from openram.models.image_wam import ImageWAMConfig, ImageWAMPolicy, ImageWAMProcessor
+    from openram.models.image_wam.convert_image_wam_checkpoint import (
         ae_and_text_encoder_state_dict,
         released_norm_stats,
     )
-    from actionkit.trainer import TrainingArguments, train
+    from openram.trainer import TrainingArguments, train
 
     flags = set(flags_list)
     _setup(flags)

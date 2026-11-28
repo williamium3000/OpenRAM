@@ -30,9 +30,9 @@ from fastwam.utils.config_resolvers import register_default_resolvers
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
-from actionkit.models.backbone.wan.vae import WanVAE
-from actionkit.models.fast_wam import FastWAMConfig, FastWAMPolicy, FastWAMProcessor
-from actionkit.models.fast_wam.convert_fast_wam_checkpoint import (
+from openram.models.backbone.wan.vae import WanVAE
+from openram.models.fast_wam import FastWAMConfig, FastWAMPolicy, FastWAMProcessor
+from openram.models.fast_wam.convert_fast_wam_checkpoint import (
     convert_state_dict,
     released_norm_stats,
     vae_and_text_encoder_state_dict,
@@ -136,7 +136,9 @@ def main() -> None:
 
     # ---- reference ----------------------------------------------------------------------------------------------
     register_default_resolvers()
-    with initialize_config_dir(config_dir=f"{os.environ['AK_ROOT']}/third_party/FastWAM/configs", version_base="1.3"):
+    with initialize_config_dir(
+        config_dir=f"{os.environ['OPENRAM_ROOT']}/third_party/FastWAM/configs", version_base="1.3"
+    ):
         cfg = compose(
             "train.yaml",
             overrides=["task=libero_optional_idm_2cam224_1e-4", f"model.action_dit_pretrained_path={backbone}"],

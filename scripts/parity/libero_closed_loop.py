@@ -6,16 +6,16 @@ the executed env actions; per episode: success and policy steps. `compare` repor
 table and, per episode, the first divergence (replan, field, max diff).
 
 `--libero-plus`: LIBERO-Plus (sim envs <env>_plus, scripts/setup_libero_plus.sh), on the first sampled task
-(`actionkit.eval.libero.libero_plus_tasks`, = ImageWAM's run_libero_manager.create_task_file) of each perturbation
+(`openram.eval.libero.libero_plus_tasks`, = ImageWAM's run_libero_manager.create_task_file) of each perturbation
 category in each suite, one trial each. ImageWAM runs with its LIBERO-Plus wrapper's model overrides
 (run_eval_flux2_libero_plus.sh: `model.qwen_context_len` = --text-len, default 128 as there). FastWAM has no
 LIBERO-Plus eval; its reference here is its own eval with the one change ImageWAM's fork of it makes for LIBERO-Plus:
 init states from `get_task_init_states` (perturbed tasks have no init-state file of their own; `fast_wam_reference`).
-On the server, from ~/actionkit/repo:
+On the server, from ~/openram/repo:
   ref  (the reference's env with LIBERO: envs/libero for fast_wam*, envs/imagewam_eval for image_wam):
-                        CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. ~/actionkit/envs/<env>/bin/sim-python \\
+                        CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. ~/openram/envs/<env>/bin/sim-python \\
                             scripts/parity/libero_closed_loop.py ref --model .. --out ref.pt [--suites ..] [--task-ids ..]
-  ours (actionkit env): CUDA_VISIBLE_DEVICES=3 PYTHONPATH=. python scripts/parity/libero_closed_loop.py ours --out ours.pt [same]
+  ours (openram env): CUDA_VISIBLE_DEVICES=3 PYTHONPATH=. python scripts/parity/libero_closed_loop.py ours --out ours.pt [same]
   compare:              python scripts/parity/libero_closed_loop.py compare --a ref*.pt --b ours*.pt
 Prefix PYTHONPATH with scripts/parity/no_msaa for deterministic rendering (see its sitecustomize.py).
 """
@@ -33,14 +33,14 @@ from pathlib import Path
 import numpy as np
 import torch
 
-MODELS = os.path.expanduser("~/actionkit/models")
+MODELS = os.path.expanduser("~/openram/models")
 FAST_WAM = {  # model: released checkpoint, reference task config, sigma_shift (FastWAM README eval commands)
     "fast_wam": ("libero_optional_idm_2cam224", "libero_optional_idm_2cam224_1e-4", 1.0),
     "fast_wam_uncond": ("libero_uncond_2cam224", "libero_uncond_2cam224_1e-4", 5.0),
 }
 IMAGE_WAM_CKPT = f"{MODELS}/yuyangalin/ImageWAM-FLUX.2-4B-LIBERO/model.pt"
 PLUS_CLASSIFICATION = os.path.expanduser(
-    "~/actionkit/third_party/LIBERO-plus/libero/libero/benchmark/task_classification.json"
+    "~/openram/third_party/LIBERO-plus/libero/libero/benchmark/task_classification.json"
 )
 
 
@@ -50,7 +50,7 @@ def sha(t: torch.Tensor) -> str:
 
 def plus_categories(args) -> dict[tuple[str, int], str]:
     """LIBERO-Plus: the first sampled task of each category in each suite -> its category."""
-    from actionkit.eval.libero import libero_plus_tasks
+    from openram.eval.libero import libero_plus_tasks
 
     first: dict = {}
     for (suite, i), c in libero_plus_tasks(json.loads(Path(PLUS_CLASSIFICATION).read_text())).items():
@@ -70,7 +70,7 @@ def fast_wam_reference(args):
     from hydra import compose, initialize_config_dir
     from hydra.utils import instantiate
 
-    root = f"{os.environ['AK_ROOT']}/third_party/FastWAM"
+    root = f"{os.environ['OPENRAM_ROOT']}/third_party/FastWAM"
     sys.path[:0] = [root, f"{root}/experiments/libero"]
     from experiments.libero import eval_libero_single as ref
     from fastwam.utils.pytorch_utils import set_global_seed
@@ -130,7 +130,7 @@ def image_wam_reference(args):
     from hydra import compose, initialize_config_dir
     from hydra.utils import instantiate
 
-    third_party = f"{os.environ['AK_ROOT']}/third_party"
+    third_party = f"{os.environ['OPENRAM_ROOT']}/third_party"
     root, flux2 = f"{third_party}/ImageWAM", f"{third_party}/flux2"
     sys.path[:0] = [root, f"{root}/src", f"{flux2}/src", flux2, f"{root}/experiments/libero"]
     from experiments.libero import eval_libero_single as ref
@@ -221,7 +221,7 @@ def run_ref(args) -> dict:
 
 
 def run_ours(args) -> dict:
-    from actionkit.envs.libero import env_action
+    from openram.envs.libero import env_action
     from scripts.eval_libero import SIM_ENVS, evaluate, load_fast_wam, load_image_wam
 
     sim_env = SIM_ENVS["image_wam" if args.model == "image_wam" else "fast_wam"]

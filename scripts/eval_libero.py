@@ -1,18 +1,37 @@
-"""Evaluate a released FastWAM or ImageWAM LIBERO checkpoint through actionkit (policy, processor, LIBERO env adapter)
+"""Evaluate a released FastWAM or ImageWAM LIBERO checkpoint through openram (policy, processor, LIBERO env adapter)
 under the reference evals' protocol (both forks of eval_libero_single.py and their configs/sim_libero.yaml: seed 42,
 replan every 10 actions, 50 trials per task, one observation per policy call; ImageWAM's documented wrapper
 scripts/flux2/run_eval_flux2_libero.sh overrides these to 12 / 25 and renders with osmesa). Model-specific, in the loaders: FastWAM compiles the reference's regions
 (`compile_action_infer: true`) and runs first-frame mode with an explicit `sigma_shift`; ImageWAM runs eager with its
-configured shift. Run from ~/actionkit/repo with env.sh sourced:
+configured shift. Run from ~/openram/repo with env.sh sourced:
   CUDA_VISIBLE_DEVICES=0 python scripts/eval_libero.py --model fast_wam --sigma-shift 1.0 \
-      --ckpt ~/actionkit/models/yuanty/fastwam/libero_optional_idm_2cam224.pt --run-dir ~/actionkit/runs/<exp>
+      --ckpt ~/openram/models/yuanty/fastwam/libero_optional_idm_2cam224.pt --run-dir ~/openram/runs/<exp>
   CUDA_VISIBLE_DEVICES=0 python scripts/eval_libero.py --model image_wam \
-      --ckpt ~/actionkit/models/yuyangalin/ImageWAM-FLUX.2-4B-LIBERO/model.pt --run-dir ~/actionkit/runs/<exp>
+      --ckpt ~/openram/models/yuyangalin/ImageWAM-FLUX.2-4B-LIBERO/model.pt --run-dir ~/openram/runs/<exp>
 `--libero-plus` evaluates on LIBERO-Plus instead, as ImageWAM's scripts/flux2/run_eval_flux2_libero_plus.sh: its 20%
 task sample, one trial per task (FastWAM keeps its own replan 10; ImageWAM's wrapper: --replan-steps 12), in the sim
 env `<SIM_ENVS>_plus` (scripts/setup_libero_plus.sh), with per-category results. ImageWAM's LIBERO-Plus wrapper also
 sets `model.qwen_context_len=128` (the released 4B config and the LIBERO wrapper: 512), so --text-len defaults to 128
 there; no LIBERO-Plus prompt exceeds 81 tokens, so this only changes the padded length (docs/models/image_wam.md).
+`--model pi05` evaluates openpi's PyTorch conversion of the released `pi05_libero` (or our trainer's export), bf16, in
+envs/pi05 (openpi's torch build), simulator in openpi's client env; its policy side is its own (replan 5, raw float64
+env actions: continuous gripper, fresh noise per call: one generator per episode). The env side defaults to the WAMs' (seed 42, 30 no-op steps, 400 / 700 max steps,
+50 trials); `--preset openpi` selects openpi's own (seed 7, 10 no-op steps, 220 / 280 / 300 / 520; docs/models/pi05.md):
+  CUDA_VISIBLE_DEVICES=2 ~/openram/envs/pi05/bin/python scripts/eval_libero.py --model pi05 --preset openpi \
+      --ckpt ~/openram/models/openpi-assets/checkpoints/pi05_libero_pytorch --run-dir ~/openram/runs/<exp>
+`--model vla0` evaluates VLA-0 (the released `ankgoyal/vla0-libero/model_last` or our export; docs/models/vla0.md) with
+its eval: `--preset vla0` (openpi's env side + a fresh env every 5 episodes), replan 1 (the policy ensembles), raw env
+actions (gripper binarized), 256x256 frames, simulator in envs/vla0_ref (the reference's packages):
+  CUDA_VISIBLE_DEVICES=0 python scripts/eval_libero.py --model vla0 --preset vla0 \
+      --ckpt ~/openram/models/ankgoyal/vla0-libero/model_last --run-dir ~/openram/runs/<exp>
+`--model starvla` evaluates a released StarVLA run directory (QwenOFT on Qwen3-VL, e.g.
+`StarVLA/Qwen3-VL-OFT-LIBERO-4in1`; base VLM `--base-vlm`) or our export with StarVLA's LIBERO eval
+(docs/models/starvla.md): openpi's env side (`--preset openpi`, one env per task), the model's 8-action chunk run open
+loop (replan 8), 256x256 frames (the processor resizes to 224 as the client), bf16 (the server's `.to(bfloat16)`),
+simulator in envs/starvla_libero (its client's packages); run in envs/starvla_parity for the reference's kernels:
+  CUDA_VISIBLE_DEVICES=0 OPENRAM_ROOT=~/openram PYTHONPATH=. ~/openram/envs/starvla_parity/bin/python \
+      scripts/eval_libero.py --model starvla --preset openpi --ckpt ~/openram/models/StarVLA/Qwen3-VL-OFT-LIBERO-4in1 \
+      --base-vlm ~/openram/models/Qwen/Qwen3-VL-4B-Instruct --run-dir ~/openram/runs/<exp>
 """
 
 from __future__ import annotations
@@ -22,25 +41,30 @@ import dataclasses
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import torch
 
-from actionkit.eval import libero
-from actionkit.models.backbone.wan.vae import WanVAE
-from actionkit.models.fast_wam.configuration_fast_wam import FastWAMConfig
-from actionkit.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats, released_policy_state_dict
-from actionkit.models.fast_wam.modeling_fast_wam import FastWAMCore, FastWAMPolicy, mot_layer
-from actionkit.models.fast_wam.processing_fast_wam import FastWAMProcessor
-from actionkit.models.image_wam.configuration_image_wam import ImageWAMConfig
-from actionkit.models.image_wam.convert_image_wam_checkpoint import released_norm_stats as image_wam_norm_stats
-from actionkit.models.image_wam.convert_image_wam_checkpoint import released_policy_state_dict as image_wam_state_dict
-from actionkit.models.image_wam.modeling_image_wam import ImageWAMPolicy
-from actionkit.models.image_wam.processing_image_wam import ImageWAMProcessor
+from openram.eval import libero
+from openram.models.backbone.wan.vae import WanVAE
+from openram.models.fast_wam.configuration_fast_wam import FastWAMConfig
+from openram.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats, released_policy_state_dict
+from openram.models.fast_wam.modeling_fast_wam import FastWAMCore, FastWAMPolicy, mot_layer
+from openram.models.fast_wam.processing_fast_wam import FastWAMProcessor
+from openram.models.image_wam.configuration_image_wam import ImageWAMConfig
+from openram.models.image_wam.convert_image_wam_checkpoint import released_norm_stats as image_wam_norm_stats
+from openram.models.image_wam.convert_image_wam_checkpoint import released_policy_state_dict as image_wam_state_dict
+from openram.models.image_wam.modeling_image_wam import ImageWAMPolicy
+from openram.models.image_wam.processing_image_wam import ImageWAMProcessor
 
 SEED = 42  # both references: configs/train.yaml `seed`
 # Simulator env per model: each reference's own (numpy / scipy versions change MuJoCo results on AVX-512 CPUs).
-# envs/libero is FastWAM's pins (scripts/setup_libero.sh); envs/imagewam_eval is ImageWAM's (setup_imagewam_eval.sh).
-SIM_ENVS = {"fast_wam": "libero", "image_wam": "imagewam_eval"}  # LIBERO-Plus: the same + "_plus"
+# envs/libero is FastWAM's pins (scripts/setup_libero.sh); envs/imagewam_eval is ImageWAM's (setup_imagewam_eval.sh);
+# envs/pi05_libero openpi's LIBERO client (setup_pi05_ref.sh); envs/vla0_ref VLA-0's (setup_vla0_ref.sh).
+# LIBERO-Plus: + "_plus". Replan: configs/sim_libero.yaml; openpi's examples/libero/main.py; VLA-0 ensembles every step.
+SIM_ENVS = {"fast_wam": "libero", "image_wam": "imagewam_eval", "pi05": "pi05_libero", "vla0": "vla0_ref",
+            "starvla": "starvla_libero"}  # fmt: skip
+REPLAN = {"fast_wam": 10, "image_wam": 10, "pi05": 5, "vla0": 1, "starvla": 8}
 
 
 def compile_like_reference(core: FastWAMCore) -> None:
@@ -60,7 +84,7 @@ def compile_like_reference(core: FastWAMCore) -> None:
     layers_c = torch.compile(layers, mode="reduce-overhead", fullgraph=True)
     velocity_c = torch.compile(core.action_velocity, mode="reduce-overhead", fullgraph=True)
 
-    # Copied from actionkit.models.fast_wam.modeling_fast_wam.FastWAMCore.prefill_video, with the layers compiled
+    # Copied from openram.models.fast_wam.modeling_fast_wam.FastWAMCore.prefill_video, with the layers compiled
     def prefill_video(first_latent, context, mask):
         timestep = torch.zeros(first_latent.shape[:1], dtype=first_latent.dtype, device=first_latent.device)
         x, _, t_mod, ctx, freqs, _ = core.video_expert.prepare(first_latent, timestep, context)
@@ -132,32 +156,119 @@ def load_image_wam(ckpt: str, text_len: int) -> tuple[ImageWAMPolicy, ImageWAMPr
     return policy, processor, params
 
 
+def load_image_wam_trained(path: str, text_len: int) -> tuple[ImageWAMPolicy, ImageWAMProcessor, dict]:
+    """A policy exported by our trainer (`runs/<exp>/policy/step_*`), run as the released one (eager); prompts padded /
+    truncated to `text_len` tokens (only the processor reads it)."""
+    policy = ImageWAMPolicy.from_pretrained(path, dtype=torch.bfloat16, device="cuda")
+    policy.config = dataclasses.replace(policy.config, text_len=text_len)
+    stats = ImageWAMProcessor.from_pretrained(path).stats
+    processor = ImageWAMProcessor(policy.config, stats, tokenizer_file=Path(path) / "tokenizer.json")
+    params = {
+        "ckpt": path, "policy": "image_wam", "dtype": "bfloat16", "action_shift": policy.config.action_shift,
+        "num_inference_steps": policy.config.num_inference_steps, "action_horizon": policy.config.action_horizon,
+        "text_len": text_len, "compile": "none (as the reference eval)",
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+    }  # fmt: skip
+    return policy, processor, params
+
+
+def load_pi05(ckpt: str) -> tuple[Any, Any, dict]:
+    """openpi's PyTorch conversion of a released checkpoint (its directory), or our trainer's export, bf16 with openpi's
+    float32 set (`Pi05Policy.to_dtype`), eager; and the inference params."""
+    from openram.models.pi05 import Pi05Policy, Pi05Processor
+    from openram.models.pi05.convert_pi05_checkpoint import load_openpi_policy
+
+    if (Path(ckpt) / "processor_config.json").is_file():  # our export
+        policy = Pi05Policy.from_pretrained(ckpt, dtype=torch.bfloat16, device="cuda")
+        processor = Pi05Processor.from_pretrained(ckpt)
+    else:
+        policy = load_openpi_policy(ckpt)
+        tokenizer = f"{os.environ['OPENRAM_ROOT']}/models/big_vision/paligemma_tokenizer.json"
+        processor = Pi05Processor(policy.config, tokenizer_file=tokenizer)
+    params = {"ckpt": ckpt, "policy": "pi05", "dtype": "bfloat16 (openpi's float32 set kept)",
+              "num_inference_steps": policy.config.num_inference_steps, "torch": torch.__version__,
+              "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES")}  # fmt: skip
+    return policy, processor, params
+
+
+def load_vla0(ckpt: str) -> tuple[Any, Any, dict]:
+    """The released checkpoint's `model_last/` (HF format) or our export, bf16, eager."""
+    from openram.models.auto import AutoPolicy, AutoProcessor
+    from openram.models.vla0.convert_vla0_checkpoint import load_policy, load_processor
+
+    if (Path(ckpt) / "model.safetensors.index.json").is_file():
+        policy, processor = load_policy(ckpt), load_processor(ckpt)
+    else:
+        policy, processor = AutoPolicy.from_pretrained(ckpt), AutoProcessor.from_pretrained(ckpt)
+    params = {"ckpt": ckpt, "policy": "vla0", "dtype": "bfloat16", "ensemble": policy.config.ensemble}
+    return policy.to("cuda").eval(), processor, params
+
+
+def load_starvla(ckpt: str, base_vlm: str | None) -> tuple[Any, Any, dict]:
+    """A released StarVLA run directory (with the base VLM folder) or our export, cast to bf16 as the reference
+    server (`.to(torch.bfloat16)`: RoPE inv_freq included), eager."""
+    from openram.models.auto import AutoPolicy, AutoProcessor
+    from openram.models.starvla.convert_starvla_checkpoint import load_policy, load_processor
+
+    if (Path(ckpt) / "checkpoints").is_dir():
+        if base_vlm is None:
+            raise ValueError("a released StarVLA run needs --base-vlm")
+        policy, processor = load_policy(ckpt, base_vlm), load_processor(ckpt, base_vlm)
+    else:
+        policy, processor = AutoPolicy.from_pretrained(ckpt), AutoProcessor.from_pretrained(ckpt)
+    from openram.models.starvla import StarVLAConfig
+
+    c = policy.config
+    assert isinstance(c, StarVLAConfig)
+    params = {"ckpt": ckpt, "policy": "starvla", "head": c.head, "dtype": "bfloat16 (whole model)",
+              "attn": c.backbone.attn_implementation, "torch": torch.__version__}  # fmt: skip
+    return policy.to(torch.bfloat16).to("cuda").eval(), processor, params
+
+
 def libero_plus_tasks() -> dict[tuple[str, int], str]:
-    path = f"{os.environ['AK_ROOT']}/third_party/LIBERO-plus/libero/libero/benchmark/task_classification.json"
+    path = f"{os.environ['OPENRAM_ROOT']}/third_party/LIBERO-plus/libero/libero/benchmark/task_classification.json"
     return libero.libero_plus_tasks(json.loads(Path(path).read_text()))
 
 
 def evaluate(policy, processor, params: dict, args: argparse.Namespace, tasks: list, categories: dict | None) -> dict:
+    if args.model == "pi05":
+        size = (policy.config.vision.image_size,) * 2
+    elif args.model == "vla0":
+        size = (policy.config.frame_size,) * 2
+    elif args.model == "starvla":
+        size = (256, 256)  # the client's render size; the processor resizes to config.image_size
+    else:
+        size = policy.config.image_size
     return libero.evaluate(
         policy, processor, tasks=tasks,
-        num_trials=args.num_trials, seed=SEED, replan_steps=args.replan_steps, image_size=policy.config.image_size,
-        num_workers=args.num_workers, python=f"{os.environ['AK_ROOT']}/envs/{args.sim_env}/bin/sim-python",
+        num_trials=args.num_trials, seed=args.seed, replan_steps=args.replan_steps, image_size=size,
+        num_workers=args.num_workers, python=f"{os.environ['OPENRAM_ROOT']}/envs/{args.sim_env}/bin/sim-python",
         run_dir=args.run_dir, params=params | {"libero_plus": categories is not None}, categories=categories,
+        num_steps_wait=args.num_steps_wait, max_steps=args.max_steps, raw_actions=args.model in ("pi05", "vla0"),
+        episodes_per_env=args.episodes_per_env, noise_per_episode=args.model == "pi05",
     )  # fmt: skip
 
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", choices=["fast_wam", "image_wam"], required=True)
-    ap.add_argument("--ckpt", required=True, help="a released .pt, or (fast_wam) our trainer's policy/step_* export")
+    ap.add_argument("--model", choices=["fast_wam", "image_wam", "pi05", "vla0", "starvla"], required=True)
+    ap.add_argument("--ckpt", required=True, help="a released .pt, or our trainer's policy/step_* export")
     ap.add_argument("--sigma-shift", type=float, help="fast_wam: 1.0 for optional_idm, 5.0 for uncond")
+    ap.add_argument("--base-vlm", help="starvla: the base VLM folder of a released run (config.json, tokenizer.json)")
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--suites", nargs="+", default=["libero_spatial", "libero_object", "libero_goal", "libero_10"])
     ap.add_argument("--task-ids", type=int, nargs="+", help="a subset of every suite's tasks (LIBERO only)")
     ap.add_argument("--libero-plus", action="store_true", help="LIBERO-Plus: its sampled tasks of --suites")
     ap.add_argument("--num-trials", type=int, help="default: 50 (LIBERO-Plus: 1)")
     ap.add_argument("--text-len", type=int, help="image_wam: prompt tokens (default 512, LIBERO-Plus 128)")
-    ap.add_argument("--replan-steps", type=int, default=10, help="configs/sim_libero.yaml (ImageWAM's wrapper: 12)")
+    ap.add_argument("--replan-steps", type=int, help="default: REPLAN (ImageWAM's wrapper: 12)")
+    ap.add_argument("--seed", type=int, help=f"env seed and per-call noise seed (default {SEED})")
+    ap.add_argument("--num-steps-wait", type=int, help=f"no-op steps after reset (default {libero.NUM_STEPS_WAIT})")
+    ap.add_argument("--max-steps", nargs="+", metavar="SUITE=N", help="max policy steps per suite (default: SUITES)")
+    ap.add_argument("--preset", choices=["openpi", "vla0"], help="openpi's env side instead of the defaults: seed 7, 10 "
+                    "no-op steps, its max steps (not with --seed / --num-steps-wait / --max-steps); vla0: the same, with "
+                    "a fresh env every 5 episodes (its launch: one process per task and 5 init states)")  # fmt: skip
+    ap.add_argument("--episodes-per-env", type=int, help="a fresh (re-seeded) env every N episodes of a task")
     ap.add_argument("--num-workers", type=int, default=20)
     ap.add_argument("--sim-env", help="conda env (with sim-python) the simulator workers run in; default: SIM_ENVS")
     return ap
@@ -170,8 +281,27 @@ def main() -> None:
         ap.error("--model fast_wam needs --sigma-shift")
     args.num_trials = args.num_trials or (1 if args.libero_plus else 50)
     args.sim_env = args.sim_env or SIM_ENVS[args.model] + ("_plus" if args.libero_plus else "")
-    if args.model == "image_wam":
-        loaded = load_image_wam(args.ckpt, args.text_len or (128 if args.libero_plus else 512))
+    args.replan_steps = args.replan_steps or REPLAN[args.model]
+    explicit = (args.seed, args.num_steps_wait, args.max_steps)
+    if args.preset in ("openpi", "vla0"):
+        if any(x is not None for x in explicit):
+            ap.error("--preset openpi sets --seed / --num-steps-wait / --max-steps")
+        args.seed, args.num_steps_wait = libero.OPENPI_SEED, libero.OPENPI_STEPS_WAIT
+        args.max_steps = libero.OPENPI_MAX_STEPS
+        args.episodes_per_env = 5 if args.preset == "vla0" else args.episodes_per_env
+    else:
+        args.seed = SEED if args.seed is None else args.seed
+        args.num_steps_wait = libero.NUM_STEPS_WAIT if args.num_steps_wait is None else args.num_steps_wait
+        args.max_steps = args.max_steps and {k: int(v) for k, v in (x.split("=") for x in args.max_steps)}
+    if args.model == "pi05":
+        loaded = load_pi05(args.ckpt)
+    elif args.model == "vla0":
+        loaded = load_vla0(args.ckpt)
+    elif args.model == "starvla":
+        loaded = load_starvla(args.ckpt, args.base_vlm)
+    elif args.model == "image_wam":
+        load = load_image_wam_trained if Path(args.ckpt).is_dir() else load_image_wam  # our export / released .pt
+        loaded = load(args.ckpt, args.text_len or (128 if args.libero_plus else 512))
     elif Path(args.ckpt).is_dir():  # our trainer's export
         loaded = load_fast_wam_trained(args.ckpt, args.sigma_shift)
     else:

@@ -1,6 +1,6 @@
 """ImageWAM data parity: the reference training data pipeline (RobotVideoDataset over the four LIBERO suites,
 configs/data/libero_omnigen2_pair.yaml, LeRobot v2.1 copy, released `dataset_stats.json`) vs ours
-(`recipes/image_wam_libero.py`: LeRobotDataset + `actionkit.data.libero` per suite, concatenated, + ImageWAMProcessor,
+(`recipes/image_wam_libero.py`: LeRobotDataset + `openram.data.libero` per suite, concatenated, + ImageWAMProcessor,
 v3 copy). Exit 1 unless every check is bit-identical:
   1. samples: at fixed (suite, episode, frame), incl. padded actions / target frame, our sample at the same global
      index as the reference's: current / target image, proprio, actions and pads, prompt; augmentation off.
@@ -10,8 +10,8 @@ v3 copy). Exit 1 unless every check is bit-identical:
      `BatchSamplerShard` for 8 processes) vs our `ResumableSampler`, every step of epochs 0 and 1 on every rank.
 
 Two steps, because torchcodec does not load in the imagewam_ref env:
-  source ~/actionkit/env.sh              && python scripts/parity/image_wam_data.py dump    <data> <out.pt>
-  source ~/actionkit/env.sh imagewam_ref && python scripts/parity/image_wam_data.py compare <data> <out.pt> <stats.json>
+  source ~/openram/env.sh              && python scripts/parity/image_wam_data.py dump    <data> <out.pt>
+  source ~/openram/env.sh imagewam_ref && python scripts/parity/image_wam_data.py compare <data> <out.pt> <stats.json>
 `<data>` holds lerobot_v30/<suite>_no_noops_lerobot (v3) and <suite>_no_noops_lerobot (v2.1).
 """
 
@@ -25,9 +25,9 @@ from pathlib import Path
 
 import torch
 
-from actionkit.data import libero
-from actionkit.data.requirements import DataRequirements
-from actionkit.data.schema import validate_sample
+from openram.data import libero
+from openram.data.requirements import DataRequirements
+from openram.data.schema import validate_sample
 
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")  # the reference's order
 # (suite, episode, frame); a negative frame counts from the episode end. -17: nothing padded, -16: only the target
@@ -45,7 +45,7 @@ SAMPLES = [
     ("libero_10", 25, -5),
 ]
 SEEDS = range(8)
-# = ImageWAMConfig().data_requirements(), checked in `compare` (actionkit.models.image_wam needs `tokenizers`).
+# = ImageWAMConfig().data_requirements(), checked in `compare` (openram.models.image_wam needs `tokenizers`).
 REQ = DataRequirements(
     fps=None,
     obs_offsets=(0,),
@@ -57,7 +57,7 @@ REQ = DataRequirements(
 
 
 def dump(data: str, out: str) -> None:
-    from actionkit.data.lerobot import LeRobotDataset
+    from openram.data.lerobot import LeRobotDataset
 
     records, offset, n = [], {}, 0
     datasets = {s: LeRobotDataset(Path(data) / "lerobot_v30" / f"{s}_no_noops_lerobot", libero.delta_indices(REQ))
@@ -85,7 +85,7 @@ def order(n: int) -> dict:
     from imagewam.utils.samplers import ResumableEpochSampler
     from torch.utils.data import BatchSampler
 
-    from actionkit.trainer.sampler import ResumableSampler
+    from openram.trainer.sampler import ResumableSampler
 
     batch, world, report = 10, 8, {"steps_per_epoch": None, "mismatched_ranks": []}
     sampler = ResumableEpochSampler(range(n), seed=42, batch_size=batch, num_processes=world)
@@ -108,8 +108,8 @@ def compare(data: str, dump_path: str, stats_json: str) -> None:
     from imagewam.utils import misc
     from omegaconf import OmegaConf
 
-    from actionkit.models.image_wam import ImageWAMConfig, ImageWAMProcessor
-    from actionkit.models.image_wam.convert_image_wam_checkpoint import released_norm_stats
+    from openram.models.image_wam import ImageWAMConfig, ImageWAMProcessor
+    from openram.models.image_wam.convert_image_wam_checkpoint import released_norm_stats
 
     config = ImageWAMConfig()
     assert config.data_requirements() == REQ
@@ -118,7 +118,7 @@ def compare(data: str, dump_path: str, stats_json: str) -> None:
     plain = ImageWAMProcessor(dataclasses.replace(config, augment_p=0.0), stats, tokenizer_file=tokenizer)
     augmenting = ImageWAMProcessor(config, stats, tokenizer_file=tokenizer)
     misc.register_work_dir(str(Path(dump_path).parent / "imagewam_ref_work"))  # RobotVideoDataset writes stats here
-    data_cfg = f"{os.environ['AK_ROOT']}/third_party/ImageWAM/configs/data/libero_omnigen2_pair.yaml"
+    data_cfg = f"{os.environ['OPENRAM_ROOT']}/third_party/ImageWAM/configs/data/libero_omnigen2_pair.yaml"
     cfg = OmegaConf.create({"data": OmegaConf.load(data_cfg)})
     ds = instantiate(
         cfg.data.train,

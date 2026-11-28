@@ -2,7 +2,7 @@
 
 > 日期：2026-11-07（2026-11-08 更新：名单加入 ImageWAM，共 9 个）· 状态：已确认，开始 M0
 > 前置文档：`docs/DESIGN.md`（v0 设计，WAM 侧细节仍然有效）、`docs/survey/`（35 个 repo 的调研）
-> 包名定为 `actionkit`（2026-11-08 确定；PyPI 上同名包已被一个无关的 REST 客户端占用，如需发布到 PyPI 再另定发行名）。
+> 包名定为 `openram`（2026-11-28 由 `actionkit` 改名，项目名 OpenRAM；PyPI 上 `openram` 已被一个无关的 SRAM 编译器项目占用，如需发布到 PyPI 再另定发行名）。
 
 ## 0. 已定决策
 
@@ -87,7 +87,7 @@ Backbone 和 Policy 分开放，统一放在 `models/backbone/<name>/`，沿用 
 ## 2. 目录结构
 
 ```
-actionkit/
+openram/
 ├── __init__.py
 ├── configuration_utils.py      # PolicyConfig 基类：严格 schema、to/from json、save/from_pretrained
 ├── modeling_utils.py           # PreTrainedPolicy 基类（§4.5）
@@ -130,7 +130,7 @@ actionkit/
 ├── eval/                       # rollout runner（用 envs/）、协议 preset、统计、结果 JSON
 ├── serve/                      # websocket + msgpack policy server，capability 握手
 ├── rl/                         # 预留（§9），SFT 阶段只放接口与 rollout 采集
-└── cli/                        # actionkit-train / eval / serve / convert / stats
+└── cli/                        # openram-train / eval / serve / convert / stats
 recipes/                        # 实验配方（Python）
 tests/
 ├── models/<name>/test_modeling_<name>.py   # 每个模型一套，继承 PolicyTesterMixin
@@ -213,7 +213,7 @@ class DataRequirements:
 
 ### 4.3 EmbodimentSpec：具名槽位
 
-数据 adapter 和 env adapter 都要把各自的原生格式映射到具名槽位，模型永远看不到原生格式（`actionkit/data/embodiment.py`）：
+数据 adapter 和 env adapter 都要把各自的原生格式映射到具名槽位，模型永远看不到原生格式（`openram/data/embodiment.py`）：
 
 ```python
 Slot(name, dim, convention="")      # convention：旋转格式 / 夹爪极性 / 绝对或增量，如 "quat_xyzw"、"axis_angle_delta"、"open_high"
@@ -302,7 +302,7 @@ class VectorEnv(Protocol):
 
 ### 4.9 Auto 注册
 
-`model_type` 就是包名：`actionkit/models/<model_type>/__init__.py` 导出 `config_class`、`policy_class`、`processor_class`，`models/auto.py` 按 `config.json` 里的 `model_type` 惰性 import，不需要映射表。仓库外的模型用 `auto.register(Config, Policy, Processor)`。包内的 import 错误原样抛出，不能静默吞掉（反例：LingBot-VLA 遍历包时吞掉了 import 错误）。`auto` 和 `backbone` 不是合法的 `model_type`。
+`model_type` 就是包名：`openram/models/<model_type>/__init__.py` 导出 `config_class`、`policy_class`、`processor_class`，`models/auto.py` 按 `config.json` 里的 `model_type` 惰性 import，不需要映射表。仓库外的模型用 `auto.register(Config, Policy, Processor)`。包内的 import 错误原样抛出，不能静默吞掉（反例：LingBot-VLA 遍历包时吞掉了 import 错误）。`auto` 和 `backbone` 不是合法的 `model_type`。
 
 ### 4.10 M0 实现中定下的约定（2026-11-08，经两轮独立 review 和一轮精简后修订）
 
@@ -337,7 +337,7 @@ class VectorEnv(Protocol):
 - 数据加载：map-style 数据集，配合 `(seed, epoch, offset)` 决定的全局采样器和 `StatefulDataLoader`。CPU worker 负责视频解码和 processor 预处理。
 - 支持 `sample_weight`：loss 按样本加权。SFT 中所有样本权重为 1，将来 AWR / 过滤式 BC 直接复用。
 - 训练中的评测通过 callback 触发：验证集 loss、开环动作 MSE、可选的仿真评测（异步提交到 eval 进程）。
-- CLI 用 `actionkit-train recipes/<name>.py:<fn> --overrides ...`，基于 tyro。
+- CLI 用 `openram-train recipes/<name>.py:<fn> --overrides ...`，基于 tyro。
 
 ## 6. 数据层（第一批）
 
@@ -437,9 +437,15 @@ reader、整数帧索引、元数据校验、按 embodiment 计算统计量（�
 ## 12. 待确认
 
 1. ~~模型名单~~：2026-11-08 确认，原 8 个保留，加入 ImageWAM。GR00T / X-VLA 的取舍到 M4 时按权重 license 再看。
+   2026-11-18：FastWAM / ImageWAM 复现后，VLA 先做 **π0.5、VLA-0、ReconVLA**（加入 ReconVLA：Qwen2-7B + SigLIP，离散动作 token，加重建注视区域的 denoiser；代码 MIT，已发布 ckpt 只有 CALVIN ABC→D）。π0.5 另加一个对照：backbone 只用原版 PaliGemma、不用 `pi05_base`，与 WAM 一样不含机器人预训练。VLA-0 代码是 CC BY-NC，不拷贝，只按论文重写。
+   2026-11-27：加入 **StarVLA**，`models/starvla/` 完全取代其仓库：其每个 framework 都是我们 config 的一个预设，
+   backbone（VLM / 视频 DiT / 无）、特征读取方式、动作头是独立的 config 轴，可任意组合；其发布的 ckpt 经转换脚本直接加载，
+   有 ckpt 的组合做 eval + 训练 per-bit 对齐与性能复现。分三层：核心（Qwen2.5/3-VL × OFT / GR00T / PI / FAST）、
+   WM4A（Wan / Cosmos 特征）+ VM4A（ACT、Diffusion Policy，即原名单 1、2 号）、长尾 framework。
+   代码是 MIT + 附加署名条款，按 P9 不拷贝，只重写；参考代码在隔离环境运行导出 fixture。验收清单见 `docs/models/starvla.md`。
 2. **算力与环境**：
    - 开发机是 Mac mini，tiny 测试可以在 CPU 或 MPS 上跑。
    - GPU 测试、fixture 导出和训练在哪里跑？集群用 Slurm 还是 k8s？
    - CI 是否能用 GPU runner？
-3. 包名和 license：`actionkit`（已确定）+ Apache-2.0。
+3. 包名和 license：`openram`（已确定）+ Apache-2.0。
 4. 里程碑顺序：按 M0→M5 默认顺序。RL 按建议分阶段（RL-0 迭代式 SFT → RL-1 自建 on-policy → RL-2 DSRL，保持 RLinf 插件兼容）。

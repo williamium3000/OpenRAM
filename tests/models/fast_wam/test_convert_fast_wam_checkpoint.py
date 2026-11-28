@@ -6,8 +6,8 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from actionkit.models.fast_wam.convert_fast_wam_checkpoint import init_policy_from_wan, resize_like
-from actionkit.models.fast_wam.modeling_fast_wam import FastWAMPolicy
+from openram.models.fast_wam.convert_fast_wam_checkpoint import init_policy_from_wan, resize_like
+from openram.models.fast_wam.modeling_fast_wam import FastWAMPolicy
 from tests.models.fast_wam.test_modeling_fast_wam import TINY
 
 BF16 = torch.bfloat16

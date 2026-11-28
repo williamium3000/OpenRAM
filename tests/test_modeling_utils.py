@@ -5,7 +5,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-from actionkit.modeling_utils import randn_tensor
+from openram.modeling_utils import randn_tensor
 from tests.toy_policy import ToyConfig, ToyPolicy, ToyProcessor, make_toy_samples, make_toy_stats
 
 

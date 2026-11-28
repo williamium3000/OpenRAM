@@ -1,4 +1,4 @@
-"""Tests for `actionkit.data.schema`: the canonical sample contract between left adapters and processors (§4.1)."""
+"""Tests for `openram.data.schema`: the canonical sample contract between left adapters and processors (§4.1)."""
 
 import dataclasses
 from typing import Any
@@ -6,8 +6,8 @@ from typing import Any
 import pytest
 import torch
 
-from actionkit.data.requirements import DataRequirements
-from actionkit.data.schema import strip_targets, validate_sample
+from openram.data.requirements import DataRequirements
+from openram.data.schema import strip_targets, validate_sample
 
 REQ = DataRequirements(
     fps=10.0,
@@ -125,7 +125,7 @@ def test_future_keys_rejected_when_not_requested():
         ("observation.images.front", torch.zeros(3, 8, 8, 3, dtype=torch.uint8)),  # wrong T_obs
         ("observation.images.front", torch.zeros(2, 3, 8, 8, dtype=torch.uint8)),  # CHW instead of HWC
         ("observation.state", torch.zeros(2, 5)),  # wrong D_state
-        ("observation.state", torch.zeros(2, 4, dtype=torch.float64)),
+        ("observation.state", torch.zeros(2, 4, dtype=torch.float16)),  # float32 or float64 only
         ("observation.state_dim_mask", torch.ones(4)),  # not bool
         ("observation.is_pad", torch.zeros(3, dtype=torch.bool)),
         ("action", torch.zeros(4, 2)),  # wrong horizon
@@ -187,3 +187,11 @@ def test_language_optional_when_not_needed():
     s = _sample()
     del s["task"]
     _check(s, req=dataclasses.replace(REQ, needs_language=False))
+
+
+def test_float64_state_and_action_are_valid():
+    # A simulator's float64 values may be kept (ReconVLA tokenizes CALVIN's float64 robot_obs as its reference does).
+    s = _sample()
+    s["observation.state"] = s["observation.state"].double()
+    s["action"] = s["action"].double()
+    _check(s)

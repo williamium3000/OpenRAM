@@ -2,8 +2,8 @@
 
 import pytest
 
-from actionkit.models import auto
-from actionkit.models.auto import AutoConfig, AutoPolicy, AutoProcessor
+from openram.models import auto
+from openram.models.auto import AutoConfig, AutoPolicy, AutoProcessor
 from tests.toy_policy import ToyConfig, ToyPolicy, ToyProcessor
 
 
@@ -24,11 +24,11 @@ def test_unknown_or_reserved_model_type(model_type):
 
 
 def test_import_errors_inside_a_model_package_propagate(tmp_path, monkeypatch):
-    pkg = tmp_path / "actionkit_ext"
+    pkg = tmp_path / "openram_ext"
     (pkg / "broken").mkdir(parents=True)
     (pkg / "broken" / "__init__.py").write_text("import not_installed_dependency\n")
-    import actionkit.models
+    import openram.models
 
-    monkeypatch.setattr(actionkit.models, "__path__", [*actionkit.models.__path__, str(pkg)])
+    monkeypatch.setattr(openram.models, "__path__", [*openram.models.__path__, str(pkg)])
     with pytest.raises(ModuleNotFoundError, match="not_installed_dependency"):
         auto.model_classes("broken")

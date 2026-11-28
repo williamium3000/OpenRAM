@@ -27,15 +27,15 @@ def weights(backbone_path: str) -> dict:
     from fastwam.models.wan22.helpers.loader import load_wan22_ti2v_5b_components
     from omegaconf import OmegaConf
 
-    from actionkit.models.fast_wam import FastWAMConfig, FastWAMPolicy
-    from actionkit.models.fast_wam.convert_fast_wam_checkpoint import DEFAULT_INIT_PREFIXES, init_policy_from_wan
+    from openram.models.fast_wam import FastWAMConfig, FastWAMPolicy
+    from openram.models.fast_wam.convert_fast_wam_checkpoint import DEFAULT_INIT_PREFIXES, init_policy_from_wan
 
     models = os.environ["DIFFSYNTH_MODEL_BASE_PATH"]
     policy = FastWAMPolicy(FastWAMConfig())
     init_policy_from_wan(policy, models)
     ours = policy.core.state_dict()
 
-    cfg = OmegaConf.load(f"{os.environ['AK_ROOT']}/third_party/FastWAM/configs/model/fastwam_optional_idm.yaml")
+    cfg = OmegaConf.load(f"{os.environ['OPENRAM_ROOT']}/third_party/FastWAM/configs/model/fastwam_optional_idm.yaml")
     video_cfg = OmegaConf.to_container(cfg.video_dit_config, resolve=False)
     assert isinstance(video_cfg, dict)
     video_cfg |= {"use_gradient_checkpointing": False, "action_dim": 7}
@@ -59,8 +59,8 @@ def weights(backbone_path: str) -> dict:
 
 
 def stats(data: str, released: str) -> dict:
-    from actionkit.data.stats import compute_min_max
-    from actionkit.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
+    from openram.data.stats import compute_min_max
+    from openram.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
 
     roots = [Path(data) / f"{s}_no_noops_lerobot" for s in SUITES]
     ours = compute_min_max(roots, ["observation.state", "action"])

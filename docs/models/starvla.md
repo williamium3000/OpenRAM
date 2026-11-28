@@ -1,0 +1,301 @@
+# StarVLA spec (supersede target)
+
+Source: `starVLA/starVLA` @ `fcb0075` (2026-11-26, default branch `starVLA_dev`; the README calls the `starVLA` branch
+"stable"). Released checkpoints: HF org `StarVLA` (45 repos, 10 collections) plus a few third-party repos (below).
+Paths: `model/...` = `starVLA/model/...`, `training/...` = `starVLA/training/...`, `examples/...` in their repo.
+
+Goal (user, 2026-11-27): `openram/models/starvla/` **fully supersedes** the StarVLA repo. Every StarVLA framework is
+a preset of our config; backbone, feature reading and action head are independent config axes and combine freely; every
+released checkpoint loads through a converter. A framework counts as supported only after the usual parity chain:
+eval per-bit (released ckpt, closed loop) → training per-bit → full training reproduces the reported number.
+
+## License (read first)
+- StarVLA code: MIT plus a nonstandard clause ("keep at least the two latest upstream StarVLA commits as separate",
+  rebase commit-message rule). Project rule P9: **no StarVLA code is copied into `openram/`**; we re-implement from
+  this spec. Their code runs only in the isolated reference env (`envs/starvla_ref`) to produce fixtures.
+- Vendored inside StarVLA: real-stanford Diffusion Policy (MIT), OpenPI PaliGemma port (Apache), LeRobot ACT (Apache).
+  We take those from their original upstreams, not from StarVLA.
+- Base weights: Qwen2.5-VL / Qwen3-VL (Qwen license per model), Cosmos-Predict2 (NVIDIA open model license),
+  Wan2.2 (Apache). Weights stay on the servers.
+
+## How StarVLA composes modules (what we replace)
+- YAML `framework.name` → `FRAMEWORK_REGISTRY` (`model/tools.py`, `build_framework` in
+  `model/framework/base_framework.py:85`): **one class per backbone × head combination** (20 in `VLM4A/`, 6 in `WM4A/`,
+  2 in `VM4A/`). A combination without a class cannot be configured.
+- The backbone class is picked by a **substring of `framework.qwenvl.base_vlm`** (`model/modules/vlm/__init__.py:1-45`;
+  order Qwen2.5-VL|nora → Qwen3-VL → Qwen3.5 → gemma-4 → molmo2 → minicpm-v → florence → cosmos-reason2 → vila).
+- Config merge order: YAML → CLI dotlist → `apply_config_compat` (`framework/share_tools.py:418-524`) → per-framework
+  dataclass defaults (`merge_framework_config`, `share_tools.py:186-258`). A checkpoint's `config.yaml` keeps only the
+  keys read during training, so **a key absent from an old checkpoint silently takes today's default**.
+- Load: `baseframework.from_pretrained` (`base_framework.py:254-321`) builds the framework from `config.yaml`, then
+  `load_state_dict(strict=True)` (PI0/PI05: own `strict=False` loader that drops shape mismatches with a log line).
+
+## Our design (`openram/models/starvla/`)
+```
+configuration_starvla.py   StarVLAConfig(backbone, reader, head, extras): explicit fields, no path-substring dispatch
+modeling_starvla.py        StarVLAPolicy: backbone + reader + head; train and infer share one code path
+modeling_starvla_heads.py  one class per head (oft, gr00t, layerwise_fm, fast, discrete_diffusion, adapter, cogact, ...)
+processing_starvla.py      images, prompt / chat template, state-as-text, normalization (min_max | q99, explicit)
+convert_starvla_checkpoint.py   their run dir (config.yaml + dataset_statistics.json + steps_N_pytorch_model.pt)
+                                → our config + safetensors + processor; one preset per StarVLA framework name
+```
+Axes (from the inventory; per-head details are specified when each tier is implemented):
+- **backbone**: VLM (Qwen2.5-VL-3B/7B, Qwen3-VL-4B / 30B-A3B, Qwen3.5-*, Cosmos-Reason2, Gemma4, MiniCPM-V, VILA,
+  Florence-2), video DiT (Wan2.2-TI2V-5B, Cosmos-Predict2-2B; WM4A) or none (ResNet; VM4A). Per-backbone settings that
+  StarVLA hard-codes become fields: padding side, attention impl (Qwen3-VL forced to SDPA, `QWen3.py:53`), system
+  prompt (Qwen2.5 adds the default one), image path, autocast dtype of `generate()`.
+- **reader**: last layer; one given layer; all layers one per head block (layerwise); all layers + per-layer projector
+  (PI_v3); layer range through a QFormer (M1); hidden states at query-token positions (OFT, LangForce); LM logits
+  (FAST); plus `pass_padding_mask` (QwenDual, QwenDiscreteDiffusion, ABot pass none).
+- **head**: GR00T DiT (flow, Beta(1.5,1), s=0.999, batch tiled R times, Euler 4); layerwise FM DiT (canonical vs
+  legacy interleave); MLP-ResNet + L1 (OFT); FAST tokens (CE); discrete diffusion (masked CE, 256 bins); VLA-Adapter
+  bridge attention; CogACT DDPM + CFG; with sub-configs for objective, time sampler, repeat count R, solver, chunk length
+  and state input.
+- **extras**: DINOv2 tokens (QwenDual, M1), state-as-text (`share_tools.py:534-559`), query / placeholder tokens,
+  FAST tokenizer + `-Action` vocabulary.
+- **Not decomposable, implemented whole**: PI0 / PI05 (the expert shares every attention layer with PaliGemma; our
+  `models/pi05/` already covers this geometry), LangForce (two backbone passes + an LM-logit loss), QwenAdapter
+  (queries written into input embeddings, head width = backbone width), InternVLA-M1 (CFG couples head and reader).
+- StarVLA quirks needed for parity (bugs included) are **explicit config switches**, off in our defaults, on in the
+  presets of checkpoints that were trained with them.
+
+## Acceptance table (the "fully superseded" checklist)
+Status columns: E = eval per-bit, T = training per-bit, P = performance reproduced. "–" = no released checkpoint
+(T + reported/original-paper number only).
+
+### Tier 1 – core (Qwen VLM × the four heads)
+| StarVLA framework | Our preset | Released checkpoint (LIBERO 4-in-1 unless noted) | Reported | E | T | P |
+|---|---|---|---|---|---|---|
+| QwenOFT | Qwen3-VL-4B · query-pos reader · oft | `StarVLA/Qwen3-VL-OFT-LIBERO-4in1` (50k) | 96.6 (card .980) | ✓ (98.05 both sides) | ✓ (1 GPU 4 steps; data; 4-GPU gate) | |
+| QwenOFT | Qwen2.5-VL-3B · query-pos · oft | `StarVLA/Qwen2.5-VL-OFT-LIBERO-4in1` (30k) | 96.1 | | | |
+| QwenGR00T | Qwen2.5-VL-3B · last layer · gr00t | `StarVLA/Qwen2.5-VL-GR00T-LIBERO-4in1` (30k) | 95.4 | | | |
+| QwenGR00T | Qwen3-VL-4B · last layer · gr00t | – (README row only) | 96.5 | – | | |
+| QwenPI | Qwen3-VL-4B · layerwise · layerwise_fm (legacy interleave) | `StarVLA/Qwen3-VL-PI-LIBERO-4in1` (100k) | 95.7 (card .975) | | | |
+| QwenPI | Qwen2.5-VL-3B · layerwise · layerwise_fm | – | 95.4 | – | | |
+| QwenFast | Qwen2.5-VL-3B-Action · logits · fast | `StarVLA/Qwen2.5-VL-FAST-LIBERO-4in1` (30k) | 95.2 (#457: 90.5 by a user) | | | |
+| QwenFast | Qwen3-VL-4B-Action · logits · fast | – | 95.4 | – | | |
+| QwenGR00T (CALVIN D→D) | Qwen2.5-VL-3B-Action · gr00t | `Simplicissimus-S/StarVLA-QwenGR00T_Qwen2.5-VL-3B-Instruct-Action_calvin_D_D` | avg len 3.786 | | | |
+| QwenOFT (RoboTwin 2.0) | Qwen3-VL-4B · oft | `StarVLA/Qwen3-VL-OFT-RoboTwin2-All` (140k) | 88.18 / 88.32 | needs RoboTwin env | | |
+
+### Tier 2 – WM4A (video-DiT features) and VM4A (no VLM)
+| StarVLA framework | Our preset | Released checkpoint | Reported | E | T | P |
+|---|---|---|---|---|---|---|
+| CosmoPredict2GR00T | Cosmos-Predict2-2B · block hook · gr00t | `StarVLA/WM4A-CosmoPredict-GR00T-LIBERO-4in1` (50k) | 94.7 (3 suites; libero_10 incomplete) | | | |
+| WanOFT | Wan2.2-TI2V-5B · block hook · oft | `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1` (60k) | 91.6 | | | |
+| CosmoPredict2OFT / PI | Cosmos · oft / layerwise_fm | – (tech report 95.8 / 95.5 @30k) | 95.8 / 95.5 | – | | |
+| WanGR00T / WanPI | Wan · gr00t / layerwise_fm | – (`StarVLA/Wan2.2-5B-PI-SIMPLE` is from starVLA-WBC) | – | – | | |
+| ACT (VM4A) | none · ACT (LeRobot ≤0.3 API, chunk 50) | – | original ACT paper | – | | |
+| DiffusionPolicy (VM4A) | none · DP UNet (real-stanford, trimmed) | – | original DP paper | – | | |
+
+### Tier 3 – long tail
+| StarVLA framework | Note | Released checkpoint |
+|---|---|---|
+| QwenPI_v3 | QwenPI + per-layer projector to 1024, state as text, R = `trainer.repeated_diffusion_steps` (16) | Bridge / RoboDojo / VLAct (`StarVLA/VLAct_Qwen3PI_*`) |
+| QwenDual | QwenGR00T + DINOv2, configurable layer, no pad mask, resize 224 in forward | BEHAVIOR (`StarVLA/11xx_BEHAVIOR_*`) |
+| QwenDiscreteDiffusion | QwenPI encoder + masked-token head | – |
+| QwenAdapter | VLA-Adapter head; vision-span argmin bug and RoPE mismatch must be copied | – |
+| InternVLA-M1 | DINOv2 + QFormer + CogACT DDPM, DDIM 5, CFG 1.5 | – |
+| LangForce | two passes, 0.7·post + 0.3·prior − 0.1·LLR | `LiamLian0727/LangForce_LIBERO` |
+| PI0 / PI05 | vendored PaliGemma, t=1 noise, Euler 10; shipped PI05 LIBERO config feeds no state | `StarVLA/pi-fast`, `tenstep_pi_model_starvla` |
+| CosmosGR00T, Gemma4GR00T, MiniCPMGR00T, Gemma4PI, MiniCPMPI | code ≡ QwenGR00T / QwenPI with another backbone: presets only | – |
+| Qwen3-VL-30B-A3B OFT | MoE backbone | `StarVLA/Qwen3-VL-30B-A3B-OFT-LIBERO` |
+| ABot_M0 | crashes at construction (VGGT import commented out, no config) | – (T only after it can run) |
+| EgoVLA | action-decoder weights never loaded from its ckpt; multi-image bug | – |
+| MiniCPMRobotManip | head lives in remote code outside the repo | – (out of scope unless the code is published) |
+
+## Released LIBERO recipes (from each checkpoint's `config.yaml`; the shipped launcher does not reproduce them)
+| Checkpoint | Framework | Base | Batch / device | Steps (cfg / saved) | LR base / VLM / head | Attn |
+|---|---|---|---|---|---|---|
+| Qwen2.5-VL-OFT / GR00T | QwenOFT / QwenGR00T | Qwen2.5-VL-3B-Instruct | 16 | 80k / 30k | 3e-5 / 1e-5 / 1e-4 | FA2 |
+| Qwen2.5-VL-FAST | QwenFast | Qwen2.5-VL-3B-Instruct-Action | 16 | 80k / 30k | 3e-5 / 1e-5 / 1e-4 | FA2 |
+| Qwen3-VL-OFT | QwenOFT | Qwen3-VL-4B-Instruct | 16 | 80k / 50k | 2.5e-5 / 1e-5 / 1e-4 | (SDPA forced at HEAD) |
+| Qwen3-VL-PI | QwenPI | Qwen3-VL-4B-Instruct | 8 | 100k / 100k | 3e-5 / 1e-5 / 1e-4 | FA2 |
+Common: seed 42, chunk 8 (`future_action_window_size` 7), 5k warmup, `cosine_with_min_lr` min 1e-6 (applied as a ratio
+to every group), AdamW fused with weight decay on every parameter, DeepSpeed ZeRO-2 bf16, GA 1, grad clip 1.0 (from the
+DeepSpeed json), `freeze_modules: true` (= nothing frozen: an empty CLI value becomes the boolean `true`), data mix
+`libero_all` (4 suites). GPU counts are not in the configs (wandb metadata of the WM checkpoints: 4×H800 Cosmos, 8×H800
+Wan); to recover per checkpoint before the training parity run.
+
+## Data (LIBERO, `dataloader/gr00t_lerobot/*`)
+- Sample i of epoch e is a pure function of sha256(e, i, 42); uniform over suites → trajectories → frames (release-era
+  code: uniform frames within a suite). Frames decoded by nearest timestamp, resized to 224 with PIL bicubic.
+- Actions min_max-normalized (min/max merged over the four suites, no clamp), gripper left raw; targets cast to fp16 by
+  the dataloader (`astype(np.float16)`), then to the head's dtype (QwenOFT: float32, the `autocast(float32)` region). Stats and step-index caches are written into the dataset directory.
+- Failed samples are retried with an unseeded random index; with `persistent_workers` (default since 2026-06) every
+  epoch replays the same samples (#470; not in the release-era code).
+- **Ours** (`openram/data/libero_ipec.py`, `recipes/starvla_libero.py`), established on the server (f18fbc2,
+  `scripts/parity/starvla_data.py`):
+  - Mixture: `get_vla_dataset` builds it with seed 42 (its default; the config's `seed` does not reach it), mode
+    train, no balancing: weights 1/4 per suite (order object, goal, spatial, 10), length 4 × 101,469 = 405,876; item k
+    of epoch e: `default_rng(safe_hash((e, k, 42)))`, a suite `choice(4, p)`, then a frame `choice(len(suite))` over
+    `steps_data_index.pkl` (= every frame in episode order, no pause-frame deletion, on all four suites).
+  - Order: their DataLoader has no sampler (sequential), batch 16 per GPU, 2 workers; accelerate's `BatchSamplerShard`
+    shards it (= our `ResumableSampler` flat padding, checked) and hands the epoch to the dataset through
+    `DataLoaderShard.set_epoch(iteration)` at each pass. Ours: `ResumableSampler(shuffle=False)` yields
+    `e * len + k`; the mixture splits it. An epoch is 3,171 DataLoader batches of 8 × 16 (80k steps ≈ 25.2 epochs).
+  - Untrained batches: every `eval_interval` (100) steps `VLATrainer.train` calls `eval_action_model`, which takes
+    the next batch of the same DataLoader for a logged MSE and does not train on it (step s trains on DataLoader batch
+    s + s // 100). Not reproduced: training is held bit-equal over the first steps only, the full run is compared on
+    performance (the user's call, 2026-11-27).
+  - Frames: their `torchvision_av` reader (torchvision 0.21 / PyAV 12.3.0): seek to the keyframe at or before the
+    timestamp (every second frame is a keyframe), decode forward to the nearest pts (pts = the parquet timestamps).
+    `scripts/convert_lerobot_v2_to_v30.py` decodes each episode once that way (PyAV 12.3.0, envs/starvla_ref) into
+    lossless FFV1 v3.0 copies (`*_lerobot_v30_ffv1`).
+  - One corrupt video: libero_goal episode 82, wrist camera: decoding fails at frame 104 (rows 104 and 105 raise in
+    their reader: it decodes one frame past the target; every other row reads through a later keyframe). Their
+    `__getitem__` then retries with `random.randint(0, len - 1)` from the worker's `random` (seeded from torch's main
+    RNG: not reproducible). Ours stores the rows black, lists them in `meta/unreadable_frames.json` and redraws from a
+    generator seeded by the index; P = 1/4 × 2/52,042 ≈ 1e-5 per item, ≈ 100 of the run's 10.24M items.
+  - Normalization runs in float64 (the parquet's float32 actions as float64; the statistics are `torch.tensor` float32
+    upcast) and numpy casts float64 → float16 once: float32 arithmetic plus torch's cast (through float32) rounds
+    ~1 in 2,000 targets differently (the processor now does it their way).
+
+## Eval protocol (LIBERO, `examples/simBenchmarks/LIBERO/eval_files`)
+- Websocket + msgpack server; unseeded unless `--seed` (the launcher passes none).
+- Client: both images rotated 180°, resized to 224 bilinear (training: bicubic; release era: cv2 INTER_AREA), two
+  images, no state; each 8-action chunk runs open loop (the ensembler is built, never used). Unnormalization on the
+  server without clipping (release era: clip to [-1, 1]); gripper > 0.5 → −1 (open).
+- 50 episodes per task, `env.seed(7)` once per task, max steps 220 / 280 / 300 / 520, 10 wait steps, 256² render,
+  mujoco 3.2.3, LIBERO commit unpinned.
+- `USE_CANONICAL_FORWARD=false` is required for `Qwen3-VL-PI-LIBERO-4in1` (`run_policy_server.sh:24-29` →
+  `diffusion_model_cfg.use_canonical_forward`). Both modes have identical weight shapes, so the wrong one loads silently.
+
+## Parity traps (collected; each becomes a fixture check)
+- Released checkpoints come from older commits (Cosmos WM `94b25d09`, not public; Wan WM `36f7c19`); `build_framework`
+  itself warns HEAD may not reproduce them. Parity is against **the code revision each checkpoint was trained with**.
+- Head inputs (targets, noise, t, state) are cast to bf16 before the head; nested fp32 autocast region around the head
+  (whether it is active under their torch 2.6 to be confirmed).
+- Per head call RNG order: GPU noise → CPU Beta draw for t → GPU dropout; batch tiled with `.repeat(R, 1, 1)`. R:
+  QwenPI hard-codes 2 (YAML ignored), QwenGR00T code fallback 4 vs defaults 8.
+- `set_seed(42 + rank)` runs after model init: new-head init is unseeded → training parity starts from their saved
+  init weights, not from a seed.
+- The in-loop eval every `eval_interval` steps draws an extra training batch (consumes data and RNG; QwenOFT's has
+  no RNG): not reproduced (Data above).
+- First optimizer step runs at lr 0 but updates Adam moments. Resume reloads weights only (non-strict).
+- WM4A: LIBERO's two views are stacked as a 2-frame video; the Wan VAE turns 2 frames into 1 latent frame, so **the
+  wrist image is dropped**. VAE encode is stochastic (`latent_dist.sample()`). Cosmos never zeroes padded T5 positions;
+  the released Wan checkpoint predates Wan's text zero-padding fix. The video DiT is fine-tuned (2.5e-5), not frozen.
+- Qwen2.5 prompt via `qwen_vl_utils.process_vision_info`; CosmosReason2 does not force left padding; M1 lower-cases
+  instructions only at inference.
+
+## Reference environment (<host>)
+- Code: `third_party/starVLA/<commit7>`, the last commit before each released LIBERO checkpoint's upload (their advice:
+  checkpoint-time code): `2318d9d` (Qwen2.5-VL OFT / GR00T / FAST, uploaded 2025-10-28), `4924ce3` (Qwen3-VL-PI,
+  2025-12-17), `f18fbc2` (Qwen3-VL-OFT, 2025-12-30; its run id `1226_libero4in1_qwen3oft`). Same requirements.txt.
+- `envs/starvla_ref` (server, Python 3.10): their requirements.txt (transformers 4.57.0, accelerate 1.5.2, deepspeed
+  0.16.9, numpy 1.26.4), torch 2.6.0+cu124, flash-attn 2.7.4.post1. `envs/starvla_libero` (client): LIBERO @8f1084e,
+  robosuite 1.4.0, mujoco 3.2.3, numpy 1.24.4; its `cv2` is 4.11.0 (opencv-python 4.11.0.86 is pulled in next to the
+  pinned headless 4.10.0.84 and wins the import; = the parity env's 4.11.0.86) (`scripts/setup_starvla_ref.sh`). `envs/starvla_parity`: the
+  server stack on Python 3.11, so the reference and openram run in one process (`scripts/setup_starvla_parity.sh`).
+- Assets (`scripts/download_starvla_assets.sh`, pinned revisions): the five Tier-1 LIBERO checkpoints, Qwen3-VL-4B-Instruct,
+  Qwen2.5-VL-3B-Instruct-Action, the four IPEC LIBERO datasets (LeRobot v2.1, AV1 256x256 videos, 20 fps).
+- Reference eval: `scripts/starvla_ref_libero.sh` (their server + client). Smoke run (2026-11-27, GPU shared):
+  Qwen3-VL-OFT libero_spatial 1 trial per task: 10 / 10.
+
+## Port (`openram/models/starvla/`, QwenOFT on Qwen3-VL)
+- Backbone: `models/backbone/qwen3_vl` (transformers 4.57.0 copied and trimmed: vision tower with deepstack, interleaved
+  mRoPE decoder, flash-attn 2 dispatch as 4.57 (padded batch: unpad + varlen; batch 1: "packed" varlen; unpadded
+  batch: `flash_attn_func`), the fast image processor's arithmetic, the chat template as a fixed string;
+  `scripts/parity/qwen3_vl.py`: every element of `hidden_states` bit-equal to transformers' on the real weights, as
+  loaded and after `.to(bfloat16)`). `hidden_states[-1]` is the last layer's output **before** the final norm.
+- Reader + head: the last `chunk` positions of the action token's first id in `hidden_states[-1]`, the MLP-ResNet in
+  float32 (= their `autocast(float32)` region with bf16 weights: weights and inputs upcast, LayerNorm included).
+- Processor: cv2 INTER_AREA 256 -> 224 per view (the client's resize), the Qwen3-VL processor, the prompt
+  `cot_prompt.replace("{instruction}", task + " Please predict the next 8 robot actions: <action>🔍x8<action>.")`;
+  out: the client's numpy un-normalization (clip, gripper threshold 0.5, float64 min_max where masked, float32) =
+  canonical LIBERO actions (gripper 1 = open); the client's final gripper flip is our env's `env_action`.
+- Eval cast: the server's `.to(torch.bfloat16)` also rounds the RoPE `inv_freq` buffers; our eval does the same
+  `policy.to(torch.bfloat16)` (`scripts/eval_libero.py --model starvla`); training too: DeepSpeed's bf16 cast leaves
+  both `inv_freq` buffers bf16 (observed after `accelerator.prepare`), so the policy has no `_keep_in_fp32_modules`.
+- Converter: `qwen_vl_interface.model.model.*` -> `backbone.*`, `action_model.model.*` -> `head.*`, the tied `lm_head`
+  dropped; config from `dataset_statistics.json` (min / max / mask).
+
+## Parity results (<host>, `StarVLA/Qwen3-VL-OFT-LIBERO-4in1`)
+1. **Open loop** (`scripts/parity/starvla.py`, envs/starvla_parity): the reference's own `predict_action` after the
+   client's resize vs ours on 4 observations: the normalized chunk and the un-normalized actions **identical**
+   (PARITY_PASS).
+2. **Closed loop, small** (`scripts/parity/starvla_closed_loop.{sh,py}`, EGL without MSAA, the reference's unchanged
+   client + its server wrapped to record each call; ours with one env worker): libero_spatial, 2 trials per task:
+   **285 / 285 calls identical** (both 224x224 views' sha1, prompt, float32 chunk), **20 / 20 episodes same outcome**
+   (19 / 20 successes on both sides).
+   **Full, 50 trials per task** (<host>, 2026-11-27): libero_spatial **6570 / 6570 calls identical, 500 / 500
+   episodes, 492 / 500 = 98.4% on both sides**; libero_goal **6948 / 6948, 500 / 500, 493 / 500 = 98.6%**;
+   libero_object **8356 / 8356, 500 / 500, 500 / 500 = 100%**; libero_10 **16398 / 16398, 500 / 500, 476 / 500 =
+   95.2%**. All four suites: **38272 / 38272 calls identical, 2000 / 2000 episodes same outcome, 1961 / 2000 = 98.05%
+   on both sides** (card .980; README 96.6).
+
+3. **Training steps, one GPU** (`scripts/parity/starvla_train.{sh,py}`, <host>, 2026-11-27, **TRAIN_PARITY_PASS**):
+   the reference's own step (`train_starvla.py`: `build_framework`, `setup_optimizer_and_scheduler`,
+   `VLATrainer.prepare_training` = accelerate + DeepSpeed 0.16.9 ZeRO-2 bf16 with their `deepspeed_zero2.yaml` /
+   `ds_config.yaml`, `VLATrainer._train_step`) vs our `openram.trainer.train`, on Qwen3-VL-4B-Instruct cut to 4
+   decoder layers (the full model's ZeRO-2 state does not fit one GPU; vision tower, weights, data and recipe real),
+   their LIBERO mixture's first 16 samples (batch 4, 4 steps; ours gets the same raw frames / actions / tasks in the
+   same order and their initial head), the released optimizer settings with a short schedule (warmup 2 of 8 steps),
+   deterministic kernels on both sides (`FLASH_ATTENTION_DETERMINISTIC=1`, torch deterministic algorithms). Every
+   step: input ids, attention mask, pixel values, grid, float32 targets, predictions, loss, gradient norm and **all 376
+   gradients identical**; after 4 steps **all 377 float32 masters identical**. Facts observed on the reference:
+   `DeepSpeedZeroOptimizer` over torch AdamW, float32 masters, clipping 1.0 in DeepSpeed's formula, two lr groups
+   (`action_model`, `qwen_vl_interface`; nothing else for `base`), **both RoPE `inv_freq` buffers bf16** after
+   `prepare` (so the policy has no `_keep_in_fp32_modules`), `freeze_modules: true` freezes nothing.
+   Our recipe settings this needs: `lr_groups={"head": 1e-4, "backbone": 1e-5}`, `lr=2.5e-5` (the optimizer default
+   that `cosine_with_min_lr` divides `min_lr` by: `min_lr_ratio=1e-6 / 2.5e-5`), `hf_warmup=True`, `total_steps`,
+   betas 0.9 / 0.95, wd 1e-8, `deepspeed_clipping=True`, `cast_forward_inputs=False` (else the float32 targets are
+   rounded to bf16). Found on the way: on **one** NCCL rank, NCCL 2.21 / 2.26's AVG / PreMulSum reduce-scatter
+   leaves the tail of some sizes unwritten (532487 elements: the last 7 = `head.fc_out.bias`'s gradient, silently
+   zero); the trainer reduces with SUM on one rank (`tests/trainer/test_multi_gpu.py::test_one_gpu_gradients_are_complete`).
+   Multi-rank reduce-scatters are unaffected.
+
+4. **Data, full LIBERO data** (`scripts/parity/starvla_data.py`, <host>, 2026-11-27, **DATA_PARITY_PASS**): the
+   reference's `get_vla_dataset` (released run's `vla_data`) behind its DataLoader sharded by accelerate's
+   `prepare_data_loader` (8 processes x 16, 2 workers) vs `LiberoIpecMixture` + `ResumableSampler(shuffle=False)` +
+   `StarVLAProcessor` on the FFV1 copies: mixture length 405,876 and suite lengths equal; **every rank's item sequence
+   (epoch, index, suite, frame) identical over 2 epochs + 4 steps** (8 x 101,536 items, across the epoch boundary);
+   **2,272 sampled items** (the first two global steps, the epoch boundary, 2,000 random ones over 25 epochs)
+   identical in suite, episode, frame, the 256x256 frames, the 224 training resize, the float16 targets and the task;
+   **all 546,930 frames of the 3,386 episode videos identical** to their reader's (the two unreadable wrist rows
+   unreadable on both sides).
+
+5. **Multi-GPU training gate, 4 GPUs** (`scripts/parity/starvla_train_multi.{sh,py}`, <host>, 2026-11-27,
+   **GATE_PASS**): the reference's step on 4 processes (accelerate + DeepSpeed ZeRO-2, the cut 4-layer VLM, batch 4 per
+   rank; each rank's prepared-DataLoader batch = mixture items r * 4 .. on all ranks) vs our FSDP2 trainer on the same
+   samples: inputs, targets and predictions bit-equal on every rank; every element of our reduced gradients within
+   the bf16 reduction-order bound of the exact mean of the reference's local gradients (max |x - m| / bound 0.70-0.71,
+   none missing); gradient norm 31.840113 vs DeepSpeed's 31.840586 (its partitioned sum order).
+
+## Training-parity checklist (from the independent review, 2026-11-27; before T is claimed)
+- Done: PIL bicubic training resize, float16-rounded targets, "first_last" padding (in the processor; the step check
+  above feeds the reference's raw frames and actions through our processor: inputs and targets identical); RoPE dtype
+  (a); backward (d); `cast_forward_inputs=False` (e); data layer and order (b)/(c): parity result 4, with float64
+  target normalization.
+- Multi-GPU: parity result 5 (4 GPUs; 8 when a node frees up, the same script with n = 8).
+- Second review (2026-11-27, of the training loop beyond one step): (f) their in-loop eval takes a training batch
+  every 100 steps: not reproduced (bit parity is required over the first steps only); (g) our trainer exported only
+  the final policy and kept only the latest training state, so the released step-50,000 weights would not have
+  existed: fixed (`save_every` saves the training state and exports the policy, `save_max` keeps the newest; the
+  recipe keeps all, every 10,000 steps = their `save_interval`). Checked unchanged: transformers'
+  `cosine_with_min_lr` (min rate = 1e-6 / the optimizer's base lr 2.5e-5, the same float expression), lr per group
+  (`qwen_vl_interface` 1e-5, `action_model` 1e-4, no `base` remainder), `freeze_modules: true` (not a string: nothing
+  frozen), weight decay on every parameter, `is_resume` without a checkpoint (no resume), the head init (theirs
+  differs between processes: the initial heads of 5 reference processes all differ; ours seeded), their checkpoints
+  = the bf16 rounding of the masters.
+- Left: the full run (`recipes/starvla_libero.py`: 80k-step schedule, 8 x 16; eval the 50k and 80k exports).
+
+## Plan
+0. (this doc) Inventory and acceptance table. Next: `envs/starvla_ref` per needed revision on <host> (transformers /
+   accelerate 1.5.2 / DeepSpeed 0.16.9 / diffusers 0.37.1 as each checkpoint's metadata says), download the Tier-1
+   LIBERO checkpoints and IPEC LIBERO data, a reference LIBERO eval smoke run.
+1. Tier 1, starting with **Qwen3-VL-OFT** (simplest head, highest score; exercises backbone, prompt, images,
+   normalization and eval protocol): E → T (data order, 1 GPU, 8 GPUs with the reduction-bound gate) → P (8 GPUs).
+   Then GR00T, PI (legacy interleave), FAST (Qwen2.5 `-Action` vocab), each E → T → P; Qwen2.5-VL variants reuse the
+   backbone work.
+2. Tier 2: WanOFT and CosmoPredict2GR00T (E → T → P; Wan reuses `models/backbone/wan`), then the unreleased WM
+   combinations (T + tech-report number), then ACT and DP (T + original paper numbers).
+3. Tier 3 in the order of the table, presets first (they cost only a fixture each).
+
+## Open items
+- Real GPU count / global batch of each released LIBERO checkpoint; which branch / commit each was trained on.
+- Library versions behind the reported numbers (robosuite, LIBERO commit); diffusers 0.37.1 resize filter.
+- IPEC LIBERO dataset facts (frame counts, gripper convention, pre-rotated frames, keyframe spacing).
+- Detailed inventories with file:line citations (condensed into per-head sections as each tier starts):
+  `docs/survey/starvla_infra.md` (config, training, data, eval), `docs/survey/starvla_vlm4a.md` (VLM frameworks, heads,
+  VLM wrappers), `docs/survey/starvla_wm_ckpts.md` (WM4A, VM4A, released checkpoints).

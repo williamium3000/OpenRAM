@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from actionkit.models.backbone.flux2.autoencoder import AutoEncoder, AutoEncoderConfig
-from actionkit.models.backbone.flux2.model import EmbedND, Flux2, Flux2Config, rope
+from openram.models.backbone.flux2.autoencoder import AutoEncoder, AutoEncoderConfig
+from openram.models.backbone.flux2.model import EmbedND, Flux2, Flux2Config, rope
 
 TINY_AE = AutoEncoderConfig(ch=32, ch_mult=(1, 2), num_res_blocks=1, z_channels=4)
 

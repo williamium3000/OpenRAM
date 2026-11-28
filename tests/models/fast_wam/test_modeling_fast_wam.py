@@ -5,10 +5,10 @@ import dataclasses
 import pytest
 import torch
 
-from actionkit.models.backbone.wan.dit import WanDiTConfig
-from actionkit.models.backbone.wan.text_encoder import WanTextEncoderConfig
-from actionkit.models.fast_wam.configuration_fast_wam import FastWAMConfig
-from actionkit.models.fast_wam.modeling_fast_wam import (
+from openram.models.backbone.wan.dit import WanDiTConfig
+from openram.models.backbone.wan.text_encoder import WanTextEncoderConfig
+from openram.models.fast_wam.configuration_fast_wam import FastWAMConfig
+from openram.models.fast_wam.modeling_fast_wam import (
     FastWAMCore,
     FastWAMPolicy,
     inference_schedule,

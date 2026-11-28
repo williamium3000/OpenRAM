@@ -42,7 +42,7 @@ strong{font-weight:650}
 <code>lab_vla_and_rl.md</code>（InternVLA/X-VLA/RDT/wall-x/Galaxea/MolmoAct/Being-H/Xiaomi + RLinf/SimpleVLA-RL）、
 <code>wam_repos.md</code>（OpenWAM×2/FastWAM/LingBot-VA/DreamZero/Cosmos Policy/GigaWorld/Motus/GE-Act/UVA/UWM/VPP/Faster-WAM 等）、
 <code>infra.md</code>（数据格式、视频 DiT 训练 infra、评测 harness、配置与复现）。
-包名暂用 <code>actionkit</code>（占位，待定）。</p>
+包名 <code>openram</code>（2026-11-28 由占位名 <code>actionkit</code> 改定）。</p>
 </blockquote>
 <hr />
 <h2>0. 定位：我们要的是什么样的 repo</h2>
@@ -121,7 +121,7 @@ strong{font-weight:650}
 </table></div>
 <hr />
 <h2>2. 整体架构</h2>
-<div class="cw"><pre><code>actionkit/
+<div class="cw"><pre><code>openram/
 ├── data/            # 原始 episode → 训练样本
 │   ├── store/       #   LeRobot-v3 布局 reader（自写；整数帧索引；元数据校验）
 │   ├── embodiment/  #   具名槽位 action/state spec + dim mask + 控制频率
@@ -179,7 +179,7 @@ embodiment_id, instruction, episode_id, frame_index   # provenance，用于干�
 - 权重 <code>w_d = mix_ratio_d × len_d^α</code>（GR00T）。
 - 全局索引 = (dataset, episode, anchor_frame)，由 <code>(seed, epoch)</code> 决定的置换；resume 状态只有 <code>(epoch, offset)</code>，套 <code>StatefulDataLoader</code>；拓扑（world size）变化时显式报错或重分片（LeRobot 做法）。
 - 每 rank 取互斥分片；数据 shuffle seed 全局一致，而噪声 / timestep RNG 按 <code>(seed, rank, step)</code> 派生。</p>
-<p><strong>Norm stats</strong>：按 embodiment 计算，默认 q01/q99，用直方图存储（可正确合并，避免 LeRobot "分位数取 min/max 包络" 的问题）；<strong>绝不写回数据集目录</strong>（InternVLA-M1 / GR00T / StarVLA 都这样做过）；只存进 run 目录与 ckpt，带数据指纹。附一个 <code>actionkit stats check</code> 工具（openpi #1025 的提议）。</p>
+<p><strong>Norm stats</strong>：按 embodiment 计算，默认 q01/q99，用直方图存储（可正确合并，避免 LeRobot "分位数取 min/max 包络" 的问题）；<strong>绝不写回数据集目录</strong>（InternVLA-M1 / GR00T / StarVLA 都这样做过）；只存进 run 目录与 ckpt，带数据指纹。附一个 <code>openram stats check</code> 工具（openpi #1025 的提议）。</p>
 <p><strong>视频解码</strong>：torchcodec CPU 解码在 dataloader worker 里，批量 <code>get_frames_at</code>、decoder LRU 缓存、解码时 resize。训练副本重编码为短 GOP、无 B 帧、H.264（A100 NVDEC 不支持 AV1，torchcodec #1609）。</p>
 <p><strong>缓存</strong>：
 - Text embedding：<strong>默认缓存</strong>，按 instruction 字符串去重（FastWAM 报告在线 T5 约损失 10% 吞吐）。

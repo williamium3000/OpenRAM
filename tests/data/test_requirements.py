@@ -1,8 +1,8 @@
-"""Tests for `actionkit.data.requirements.DataRequirements` (plan §4.2)."""
+"""Tests for `openram.data.requirements.DataRequirements` (plan §4.2)."""
 
 import pytest
 
-from actionkit.data.requirements import DataRequirements
+from openram.data.requirements import DataRequirements
 
 
 def test_basic_fields_and_action_offsets():

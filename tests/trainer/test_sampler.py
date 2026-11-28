@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from actionkit.trainer.sampler import ResumableSampler
+from openram.trainer.sampler import ResumableSampler
 
 
 # Copied from FastWAM src/fastwam/utils/samplers.py (MIT), resume offset omitted.
@@ -71,3 +71,24 @@ def test_start_step_resumes_mid_epoch():
     sampler.start_step = spe + 3
     assert list(sampler) == full[3 * 4 :]
     assert len(sampler) == len(full) - 3 * 4
+
+
+def test_unsharded_ranks_each_shuffle_the_whole_dataset():
+    """`shard=False`: every rank walks its own permutation of all n samples per epoch (seeded per rank)."""
+    orders = [list(ResumableSampler(10, seed=3, batch_size=4, rank=r, world_size=2, shard=False)) for r in (0, 1)]
+    for order in orders:
+        assert len(order) == 12 and sorted(order[:10]) == list(range(10))  # ceil(10 / 4) = 3 steps, padded
+    assert orders[0] != orders[1]
+    assert orders[0] == list(ResumableSampler(10, seed=3, batch_size=4, rank=0, world_size=2, shard=False))
+
+
+@pytest.mark.parametrize(("n", "batch_size", "world_size"), [(70, 4, 2), (37, 4, 3), (101, 3, 4)])
+def test_unshuffled_order_is_the_dataset_order_tagged_with_the_epoch(n, batch_size, world_size):
+    """`shuffle=False`: a SequentialSampler behind `BatchSamplerShard` (StarVLA's DataLoader), each index plus
+    epoch * n (the epoch accelerate hands such datasets through `set_epoch`)."""
+    for rank in range(world_size):
+        sampler = ResumableSampler(n, seed=42, batch_size=batch_size, rank=rank, world_size=world_size, shuffle=False)
+        for epoch in range(3):
+            sampler.start_step = epoch * sampler.steps_per_epoch
+            ref = _reference_rank_batches(list(range(n)), batch_size, world_size, rank)
+            assert list(sampler) == [epoch * n + i for b in ref for i in b]

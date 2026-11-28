@@ -33,15 +33,15 @@ from hydra.utils import instantiate
 from imagewam.trainer import Wan22Trainer
 from imagewam.utils.config_resolvers import register_default_resolvers
 
-from actionkit.models.image_wam import ImageWAMConfig, ImageWAMPolicy, ImageWAMProcessor
-from actionkit.models.image_wam.convert_image_wam_checkpoint import (
+from openram.models.image_wam import ImageWAMConfig, ImageWAMPolicy, ImageWAMProcessor
+from openram.models.image_wam.convert_image_wam_checkpoint import (
     KLEIN_FILE,
     ae_and_text_encoder_state_dict,
     convert_state_dict,
     released_norm_stats,
 )
-from actionkit.models.image_wam.modeling_image_wam import pack
-from actionkit.trainer.trainer import lr_multiplier
+from openram.models.image_wam.modeling_image_wam import pack
+from openram.trainer.trainer import lr_multiplier
 
 RECORDS = (1, 7)  # image_wam_data.py SAMPLES: no padding; 7 padded actions and a padded target frame
 SEED = 42
@@ -91,7 +91,7 @@ def training_step(fn) -> tuple[tuple, dict]:
 
 
 def build_reference(models: str, init_file: str):
-    root = f"{os.environ['AK_ROOT']}/third_party"
+    root = f"{os.environ['OPENRAM_ROOT']}/third_party"
     register_default_resolvers()
     overrides = [
         "task=libero_flux2_klein_4b_base_imagewam",

@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>actionkit 实现计划</title>
+<title>openram 实现计划</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@500;600&family=Noto+Sans+SC:wght@400;600&display=swap" rel="stylesheet">
 <style>
@@ -38,7 +38,7 @@ strong{font-weight:650}
 <blockquote>
 <p>日期：2026-11-07（2026-11-08 更新：名单加入 ImageWAM，共 9 个）· 状态：已确认，开始 M0
 前置文档：<code>docs/DESIGN.md</code>（v0 设计，WAM 侧细节仍然有效）、<code>docs/survey/</code>（35 个 repo 的调研）
-包名定为 <code>actionkit</code>（2026-11-08 确定；PyPI 上同名包已被一个无关的 REST 客户端占用，如需发布到 PyPI 再另定发行名）。</p>
+包名定为 <code>openram</code>（2026-11-28 由 <code>actionkit</code> 改名，项目名 OpenRAM；PyPI 上 <code>openram</code> 已被一个无关的 SRAM 编译器项目占用，如需发布到 PyPI 再另定发行名）。</p>
 </blockquote>
 <h2>0. 已定决策</h2>
 <ol>
@@ -259,7 +259,7 @@ strong{font-weight:650}
 </ul>
 <hr />
 <h2>2. 目录结构</h2>
-<div class="cw"><pre><code>actionkit/
+<div class="cw"><pre><code>openram/
 ├── __init__.py
 ├── configuration_utils.py      # PolicyConfig 基类：严格 schema、to/from json、save/from_pretrained
 ├── modeling_utils.py           # PreTrainedPolicy 基类（§4.5）
@@ -302,7 +302,7 @@ strong{font-weight:650}
 ├── eval/                       # rollout runner（用 envs/）、协议 preset、统计、结果 JSON
 ├── serve/                      # websocket + msgpack policy server，capability 握手
 ├── rl/                         # 预留（§9），SFT 阶段只放接口与 rollout 采集
-└── cli/                        # actionkit-train / eval / serve / convert / stats
+└── cli/                        # openram-train / eval / serve / convert / stats
 recipes/                        # 实验配方（Python）
 tests/
 ├── models/&lt;name&gt;/test_modeling_&lt;name&gt;.py   # 每个模型一套，继承 PolicyTesterMixin
@@ -393,7 +393,7 @@ class DataRequirements:
 </code></pre></div>
 <p><code>config.data_requirements()</code> 返回这个对象，数据层据此切窗口。这相当于 LeRobot 的 <code>delta_timestamps</code>，区别是用<strong>整数帧偏移</strong>而不是浮点时间（lerobot #5187 有时间戳漂移问题）。</p>
 <h3>4.3 EmbodimentSpec：具名槽位</h3>
-<p>数据 adapter 和 env adapter 都要把各自的原生格式映射到具名槽位，模型永远看不到原生格式（<code>actionkit/data/embodiment.py</code>）：</p>
+<p>数据 adapter 和 env adapter 都要把各自的原生格式映射到具名槽位，模型永远看不到原生格式（<code>openram/data/embodiment.py</code>）：</p>
 <div class="cw"><pre><code class="language-python">Slot(name, dim, convention=&quot;&quot;)      # convention：旋转格式 / 夹爪极性 / 绝对或增量，如 &quot;quat_xyzw&quot;、&quot;axis_angle_delta&quot;、&quot;open_high&quot;
 EmbodimentSpec(name, control_hz, action_slots, state_slots, cameras)
 unified_layout(specs, &quot;action&quot; | &quot;state&quot;)   # 多 embodiment 混训时的槽位并集；同名槽位必须完全相同，否则报错
@@ -463,7 +463,7 @@ class PolicyCapabilities:
 <li>同时实现 vla-evaluation-harness 的 server 协议，用来跑它支持的 benchmark。</li>
 </ul>
 <h3>4.9 Auto 注册</h3>
-<p><code>model_type</code> 就是包名：<code>actionkit/models/&lt;model_type&gt;/__init__.py</code> 导出 <code>config_class</code>、<code>policy_class</code>、<code>processor_class</code>，<code>models/auto.py</code> 按 <code>config.json</code> 里的 <code>model_type</code> 惰性 import，不需要映射表。仓库外的模型用 <code>auto.register(Config, Policy, Processor)</code>。包内的 import 错误原样抛出，不能静默吞掉（反例：LingBot-VLA 遍历包时吞掉了 import 错误）。<code>auto</code> 和 <code>backbone</code> 不是合法的 <code>model_type</code>。</p>
+<p><code>model_type</code> 就是包名：<code>openram/models/&lt;model_type&gt;/__init__.py</code> 导出 <code>config_class</code>、<code>policy_class</code>、<code>processor_class</code>，<code>models/auto.py</code> 按 <code>config.json</code> 里的 <code>model_type</code> 惰性 import，不需要映射表。仓库外的模型用 <code>auto.register(Config, Policy, Processor)</code>。包内的 import 错误原样抛出，不能静默吞掉（反例：LingBot-VLA 遍历包时吞掉了 import 错误）。<code>auto</code> 和 <code>backbone</code> 不是合法的 <code>model_type</code>。</p>
 <h3>4.10 M0 实现中定下的约定（2026-11-08，经两轮独立 review 和一轮精简后修订）</h3>
 <ul>
 <li><strong>Config 不可变</strong>：<code>@dataclass(kw_only=True, frozen=True)</code>，覆盖字段用 <code>dataclasses.replace</code>（会重新跑 <code>validate()</code>）。字段类型只允许 bool/int/float/str、Literal、<code>X | None</code>、<code>tuple[...]</code>、<code>list[X]</code>、<code>dict[str, X]</code>、嵌套 dataclass、Any；其他类型在加载时报错。</li>
@@ -496,7 +496,7 @@ class PolicyCapabilities:
 <li>数据加载：map-style 数据集，配合 <code>(seed, epoch, offset)</code> 决定的全局采样器和 <code>StatefulDataLoader</code>。CPU worker 负责视频解码和 processor 预处理。</li>
 <li>支持 <code>sample_weight</code>：loss 按样本加权。SFT 中所有样本权重为 1，将来 AWR / 过滤式 BC 直接复用。</li>
 <li>训练中的评测通过 callback 触发：验证集 loss、开环动作 MSE、可选的仿真评测（异步提交到 eval 进程）。</li>
-<li>CLI 用 <code>actionkit-train recipes/&lt;name&gt;.py:&lt;fn&gt; --overrides ...</code>，基于 tyro。</li>
+<li>CLI 用 <code>openram-train recipes/&lt;name&gt;.py:&lt;fn&gt; --overrides ...</code>，基于 tyro。</li>
 </ul>
 <h2>6. 数据层（第一批）</h2>
 <div class="tw"><table>
@@ -692,6 +692,6 @@ class PolicyCapabilities:
    - 开发机是 Mac mini，tiny 测试可以在 CPU 或 MPS 上跑。
    - GPU 测试、fixture 导出和训练在哪里跑？集群用 Slurm 还是 k8s？
    - CI 是否能用 GPU runner？</li>
-<li>包名和 license：<code>actionkit</code>（已确定）+ Apache-2.0。</li>
+<li>包名和 license：<code>openram</code>（已确定）+ Apache-2.0。</li>
 <li>里程碑顺序：按 M0→M5 默认顺序。RL 按建议分阶段（RL-0 迭代式 SFT → RL-1 自建 on-policy → RL-2 DSRL，保持 RLinf 插件兼容）。</li>
 </ol></main></body></html>

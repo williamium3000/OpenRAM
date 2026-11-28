@@ -2,7 +2,7 @@
 init states 0..inits-1, 30 no-ops each, then a fixed random action sequence, and stores per-step camera images and
 sim state. `--repeats` envs run one after another in this process; run the script twice to compare across processes.
 The renderer is the launcher's (MUJOCO_GL=egl by default, or osmesa):
-  CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. [MUJOCO_GL=osmesa] ~/actionkit/envs/libero/bin/sim-python \
+  CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. [MUJOCO_GL=osmesa] ~/openram/envs/libero/bin/sim-python \
       scripts/parity/libero_render.py --out run_a.pt [--compare run_b.pt]
 """
 
@@ -79,7 +79,7 @@ def main() -> None:
     ap.add_argument("--rerender", action="store_true", help="only: render one state repeatedly, per context")
     ap.add_argument("--repo", default="FastWAM", help="whose experiments/libero/libero_utils.py (FastWAM or ImageWAM)")
     args = ap.parse_args()
-    root = f"{os.environ['AK_ROOT']}/third_party/{args.repo}"
+    root = f"{os.environ['OPENRAM_ROOT']}/third_party/{args.repo}"
     sys.path[:0] = [root, f"{root}/experiments/libero"]
     from experiments.libero import libero_utils as ref
     from libero.libero import benchmark, get_libero_path

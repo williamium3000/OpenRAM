@@ -41,7 +41,7 @@ import torch
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 REPO = Path(__file__).resolve().parents[2]
-MODELS = Path("~/actionkit/models").expanduser()
+MODELS = Path("~/openram/models").expanduser()
 GB = 2**30
 
 
@@ -76,13 +76,13 @@ def load_recipe():
 
 def build_data(config, batch: int, num_workers: int = 8):
     """The recipe's dataset, processor and loader (the trainer's: sampler, workers running the processor)."""
-    from actionkit.data import libero
-    from actionkit.models.fast_wam import FastWAMProcessor
-    from actionkit.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
-    from actionkit.trainer.sampler import ResumableSampler
+    from openram.data import libero
+    from openram.models.fast_wam import FastWAMProcessor
+    from openram.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
+    from openram.trainer.sampler import ResumableSampler
 
     recipe = load_recipe()
-    data = Path("~/actionkit/data/LIBERO-fastwam/lerobot_v30").expanduser()
+    data = Path("~/openram/data/LIBERO-fastwam/lerobot_v30").expanduser()
     req = config.data_requirements()
     dataset = torch.utils.data.ConcatDataset(
         [recipe.LiberoDataset(data / f"{s}_no_noops_lerobot", req) for s in recipe.SUITES]
@@ -173,9 +173,9 @@ def run_passes(out: Path, step_fn, loader, args: dict, timer: Timer) -> dict:
 
 
 def ours(out: Path, args: dict) -> dict:
-    from actionkit.models.backbone.wan.dit import WanDiTConfig
-    from actionkit.models.backbone.wan.text_encoder import WanTextEncoderConfig
-    from actionkit.models.fast_wam import FastWAMConfig, FastWAMPolicy, modeling_fast_wam
+    from openram.models.backbone.wan.dit import WanDiTConfig
+    from openram.models.backbone.wan.text_encoder import WanTextEncoderConfig
+    from openram.models.fast_wam import FastWAMConfig, FastWAMPolicy, modeling_fast_wam
 
     batch, layers = int(args.get("batch", 16)), int(args.get("layers", 30))
     config = FastWAMConfig()
@@ -228,7 +228,7 @@ def ref(out: Path, args: dict) -> dict:
     from hydra import compose, initialize_config_dir
     from hydra.utils import instantiate
 
-    from actionkit.models.fast_wam import FastWAMConfig
+    from openram.models.fast_wam import FastWAMConfig
 
     batch, layers, text = int(args.get("batch", 4)), int(args.get("layers", 30)), args.get("text", "cache")
     c = FastWAMConfig()
@@ -254,7 +254,9 @@ def ref(out: Path, args: dict) -> dict:
     ]
     if layers != 30:
         overrides += [f"model.video_dit_config.num_layers={layers}", f"model.action_dit_config.num_layers={layers}"]
-    with initialize_config_dir(config_dir=f"{os.environ['AK_ROOT']}/third_party/FastWAM/configs", version_base="1.3"):
+    with initialize_config_dir(
+        config_dir=f"{os.environ['OPENRAM_ROOT']}/third_party/FastWAM/configs", version_base="1.3"
+    ):
         cfg = compose("train.yaml", overrides=overrides)
     model = instantiate(cfg.model, model_dtype=torch.bfloat16, device="cuda")
     Wan22Trainer._apply_dit_only_train_mode(model)  # its trainer's: DiT + proprio encoder trained, in train mode
@@ -286,8 +288,8 @@ def opt(out: Path, args: dict) -> dict:
     import torch.distributed as dist
     from torch.distributed.tensor import DTensor, Shard
 
-    from actionkit.models.fast_wam import FastWAMConfig
-    from actionkit.models.fast_wam.modeling_fast_wam import FastWAMCore
+    from openram.models.fast_wam import FastWAMConfig
+    from openram.models.fast_wam.modeling_fast_wam import FastWAMCore
 
     shards, steps = int(args.get("shards", 8)), int(args.get("steps", 20))
     with torch.device("meta"):
@@ -344,8 +346,8 @@ def fsdp(out: Path, args: dict) -> dict:
     import torch.distributed as dist
     from torch.distributed.fsdp import FSDPModule
 
-    from actionkit.models.fast_wam import FastWAMConfig, FastWAMPolicy
-    from actionkit.trainer.trainer import shard
+    from openram.models.fast_wam import FastWAMConfig, FastWAMPolicy
+    from openram.trainer.trainer import shard
 
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)

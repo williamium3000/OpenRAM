@@ -7,9 +7,9 @@ import pytest
 import torch
 from PIL import Image
 
-from actionkit.data.requirements import DataRequirements
-from actionkit.data.schema import validate_sample
-from actionkit.envs import libero
+from openram.data.requirements import DataRequirements
+from openram.data.schema import validate_sample
+from openram.envs import libero
 
 
 def raw_obs(seed: int = 0, size: int = 8) -> dict[str, np.ndarray]:
@@ -133,3 +133,14 @@ def test_success_on_the_last_allowed_step_counts(env):
     actions = np.zeros((5, 7), np.float32)
     actions[:, 0] = 0.2  # FakeSim succeeds at x >= 1: on step 5 = max_steps
     assert e.step(actions)[1:] == (True, 5)
+
+
+def test_raw_actions_are_sent_unchanged(monkeypatch):
+    """openpi's protocol: the policy's float64 env actions (continuous gripper) go to the simulator as they are."""
+    sim = FakeSim()
+    monkeypatch.setattr(libero, "make_sim", lambda suite, task_id, seed: (sim, "t", np.zeros((1, 1))))
+    e = libero.LiberoEnv("libero_goal", 0, seed=7, image_size=(8, 8), max_steps=5, num_steps_wait=0, raw_actions=True)
+    e.reset(trial=0)
+    actions = [[0.3, 0.1, 0.2, 0.0, 0.0, 0.0, -0.3], [0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.9999]]
+    assert e.step(actions)[1:] == (False, 2)
+    assert sim.calls[2:] == actions

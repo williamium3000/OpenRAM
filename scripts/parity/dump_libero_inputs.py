@@ -1,7 +1,7 @@
 """Dump 10 LIBERO observations (current frame of both cameras, state, task) for the inference parity scripts.
 
-Runs on the server in the actionkit env:
-  python scripts/parity/dump_libero_inputs.py ~/actionkit/data/LIBERO-fastwam/lerobot_v30 ~/actionkit/runs/parity/libero_inputs.pt
+Runs on the server in the openram env:
+  python scripts/parity/dump_libero_inputs.py ~/openram/data/LIBERO-fastwam/lerobot_v30 ~/openram/runs/parity/libero_inputs.pt
 Output: `image` uint8 [N, 3, 224, 448] (main | wrist, each resized to 224x224), `state` float32 [N, 8], `task`, `where`.
 """
 
@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from actionkit.data.lerobot import LeRobotDataset
+from openram.data.lerobot import LeRobotDataset
 
 SUITES = {"libero_spatial": 3, "libero_object": 3, "libero_goal": 2, "libero_10": 2}
 CAMERAS = ("observation.images.image", "observation.images.wrist_image")

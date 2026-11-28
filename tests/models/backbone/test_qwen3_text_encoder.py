@@ -4,7 +4,7 @@ import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 
-from actionkit.models.backbone.qwen3.text_encoder import Qwen3TextEncoder, Qwen3TextEncoderConfig, Qwen3Tokenizer
+from openram.models.backbone.qwen3.text_encoder import Qwen3TextEncoder, Qwen3TextEncoderConfig, Qwen3Tokenizer
 
 TINY = Qwen3TextEncoderConfig(
     vocab_size=50, hidden_size=16, intermediate_size=32, num_heads=4, num_kv_heads=2, head_dim=8, output_layers=(1, 3)

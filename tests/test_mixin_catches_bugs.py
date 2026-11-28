@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from actionkit.outputs import ActionOutput, PolicyCapabilities
+from openram.outputs import ActionOutput, PolicyCapabilities
 from tests import test_toy_policy
 from tests.toy_policy import ToyPolicy, ToyProcessor
 
@@ -99,7 +99,7 @@ def test_catches_non_canonical_test_samples():
         def get_samples(self, config, n):
             samples = super().get_samples(config, n)
             for s in samples:
-                s["observation.state"] = s["observation.state"].double()  # canonical state is float32
+                s["observation.state"] = s["observation.state"].half()  # canonical state is float32 or float64
             return samples
 
     with pytest.raises(ValueError, match=r"observation\.state"):

@@ -2,7 +2,7 @@
 default, configs/sim_libero.yaml). Compares, per sample, on the same inputs and noise seed:
   ref compiled vs ref eager; ours eager vs ref eager; ours with the reference's compiled regions vs ref compiled.
 Runs in the `fastwam_ref` env (imports both):
-  python scripts/parity/fast_wam_compile.py ref --inputs ~/actionkit/runs/parity/libero_inputs.pt --ref-out X.pt
+  python scripts/parity/fast_wam_compile.py ref --inputs ~/openram/runs/parity/libero_inputs.pt --ref-out X.pt
   python scripts/parity/fast_wam_compile.py ours --inputs ... --ref-out X.pt   (two processes: one model per GPU fits)
 """
 
@@ -15,14 +15,14 @@ import torch
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
-from actionkit.models.backbone.wan.text_encoder import WanTokenizer
-from actionkit.models.backbone.wan.vae import WanVAE
-from actionkit.models.fast_wam.configuration_fast_wam import FastWAMConfig
-from actionkit.models.fast_wam.convert_fast_wam_checkpoint import released_policy_state_dict
-from actionkit.models.fast_wam.modeling_fast_wam import FastWAMPolicy
+from openram.models.backbone.wan.text_encoder import WanTokenizer
+from openram.models.backbone.wan.vae import WanVAE
+from openram.models.fast_wam.configuration_fast_wam import FastWAMConfig
+from openram.models.fast_wam.convert_fast_wam_checkpoint import released_policy_state_dict
+from openram.models.fast_wam.modeling_fast_wam import FastWAMPolicy
 from scripts.eval_libero import compile_like_reference
 
-CKPT = os.path.expanduser("~/actionkit/models/yuanty/fastwam/libero_optional_idm_2cam224.pt")
+CKPT = os.path.expanduser("~/openram/models/yuanty/fastwam/libero_optional_idm_2cam224.pt")
 
 
 def max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -42,7 +42,9 @@ def cases(data):
 def run_ref(data) -> dict[str, list[torch.Tensor]]:
     from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
 
-    with initialize_config_dir(config_dir=f"{os.environ['AK_ROOT']}/third_party/FastWAM/configs", version_base="1.3"):
+    with initialize_config_dir(
+        config_dir=f"{os.environ['OPENRAM_ROOT']}/third_party/FastWAM/configs", version_base="1.3"
+    ):
         cfg = compose("sim_libero.yaml", overrides=["task=libero_optional_idm_2cam224_1e-4"])
     ref = instantiate(cfg.model, model_dtype=torch.bfloat16, device="cuda")
     ref.load_checkpoint(CKPT)

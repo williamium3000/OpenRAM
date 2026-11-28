@@ -1,7 +1,7 @@
 """ImageWAM (FLUX.2 [klein] 4B) on LIBERO (4 suites, 2 cameras at 224x224): ImageWAM's
 `libero_flux2_klein_4b_base_imagewam` recipe (the released ImageWAM-FLUX.2-4B-LIBERO `config.yaml`).
 
-    torchrun --nproc-per-node 8 -m actionkit.trainer recipes/image_wam_libero.py output_dir=$HOME/actionkit/runs/<exp>
+    torchrun --nproc-per-node 8 -m openram.trainer recipes/image_wam_libero.py output_dir=$HOME/openram/runs/<exp>
 
 Reference: configs/task/libero_flux2_klein_4b_base_imagewam.yaml on configs/train.yaml, launched by
 scripts/flux2/run_train_flux2_klein_imagewam.sh (accelerate + DeepSpeed ZeRO-1, bf16) on 8 GPUs; the trainer and
@@ -20,12 +20,12 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import ConcatDataset, Dataset
 
-from actionkit.data import libero
-from actionkit.data.lerobot import LeRobotDataset
-from actionkit.data.requirements import DataRequirements
-from actionkit.models.image_wam import ImageWAMConfig, ImageWAMPolicy, ImageWAMProcessor
-from actionkit.models.image_wam.convert_image_wam_checkpoint import init_policy_from_flux2, released_norm_stats
-from actionkit.trainer import TrainingArguments
+from openram.data import libero
+from openram.data.lerobot import LeRobotDataset
+from openram.data.requirements import DataRequirements
+from openram.models.image_wam import ImageWAMConfig, ImageWAMPolicy, ImageWAMProcessor
+from openram.models.image_wam.convert_image_wam_checkpoint import init_policy_from_flux2, released_norm_stats
+from openram.trainer import TrainingArguments
 
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")  # the reference's order (= sample indices)
 
@@ -57,8 +57,8 @@ def build_policy(config: ImageWAMConfig, models: Path) -> ImageWAMPolicy:
 
 def recipe(
     output_dir: str,
-    data_dir: str = "~/actionkit/data/LIBERO-fastwam/lerobot_v30",
-    models_dir: str = "~/actionkit/models",
+    data_dir: str = "~/openram/data/LIBERO-fastwam/lerobot_v30",
+    models_dir: str = "~/openram/models",
     **overrides,
 ):
     config = ImageWAMConfig()  # its defaults are this recipe (incl. the train augmentation, p = 0.65)

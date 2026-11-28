@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Download everything FastWAM parity and LIBERO training need (~70 GB) into ~/actionkit. Run on the server:
+# Download everything FastWAM parity and LIBERO training need (~70 GB) into ~/openram. Run on the server:
 #   scripts/run.sh <host> download_fastwam bash scripts/download_fastwam_assets.sh
 set -euxo pipefail
-source "$HOME/actionkit/env.sh"
-M=$AK_ROOT/models  # layout <repo_id>/<file>, which FastWAM reads via DIFFSYNTH_MODEL_BASE_PATH
+source "$HOME/openram/env.sh"
+M=$OPENRAM_ROOT/models  # layout <repo_id>/<file>, which FastWAM reads via DIFFSYNTH_MODEL_BASE_PATH
 get() { hf download "$@" --max-workers 8; }
 
 get Wan-AI/Wan2.2-TI2V-5B config.json diffusion_pytorch_model.safetensors.index.json \
@@ -16,6 +16,6 @@ for f in models_t5_umt5-xxl-enc-bf16.safetensors Wan2.2_VAE.safetensors; do
   curl -fL -C - --retry 5 -o "$M/$C/$f" "https://modelscope.cn/models/$C/resolve/master/$f"
 done
 get yuanty/fastwam --local-dir "$M/yuanty/fastwam"
-get yuanty/LIBERO-fastwam --repo-type dataset --local-dir "$AK_ROOT/data/LIBERO-fastwam"
-du -sh "$M"/*/* "$AK_ROOT/data/LIBERO-fastwam"
+get yuanty/LIBERO-fastwam --repo-type dataset --local-dir "$OPENRAM_ROOT/data/LIBERO-fastwam"
+du -sh "$M"/*/* "$OPENRAM_ROOT/data/LIBERO-fastwam"
 echo DOWNLOAD_DONE

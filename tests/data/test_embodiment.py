@@ -1,11 +1,11 @@
-"""Tests for `actionkit.data.embodiment`: named slots, layouts and embodiment specs (plan §4.3)."""
+"""Tests for `openram.data.embodiment`: named slots, layouts and embodiment specs (plan §4.3)."""
 
 import json
 
 import pytest
 import torch
 
-from actionkit.data.embodiment import EmbodimentSpec, Slot, SlotLayout, unified_layout
+from openram.data.embodiment import EmbodimentSpec, Slot, SlotLayout, unified_layout
 
 FRANKA = EmbodimentSpec(
     name="franka_libero",

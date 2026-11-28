@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from actionkit.models.backbone.wan.vae import WanVAE
+from openram.models.backbone.wan.vae import WanVAE
 
 
 @pytest.fixture(scope="module")

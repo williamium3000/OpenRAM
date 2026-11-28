@@ -1,4 +1,4 @@
-"""Tests for the LeRobot v3.0 reader (`actionkit.data.lerobot`): integer frame windows with padding."""
+"""Tests for the LeRobot v3.0 reader (`openram.data.lerobot`): integer frame windows with padding."""
 
 import json
 import shutil
@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from actionkit.data.lerobot import LeRobotDataset
+from openram.data.lerobot import LeRobotDataset
 
 FPS = 10
 LENGTHS = [5, 3]  # two episodes stored back to back in one data file and one video file

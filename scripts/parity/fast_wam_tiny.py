@@ -14,10 +14,10 @@ from fastwam.models.wan22.fastwam import FastWAM as RefFastWAM
 from fastwam.models.wan22.mot import MoT
 from fastwam.models.wan22.wan_video_dit import WanVideoDiT as RefVideoDiT
 
-from actionkit.models.backbone.wan.dit import WanDiTConfig
-from actionkit.models.fast_wam.configuration_fast_wam import FastWAMConfig
-from actionkit.models.fast_wam.convert_fast_wam_checkpoint import convert_state_dict
-from actionkit.models.fast_wam.modeling_fast_wam import FastWAMCore
+from openram.models.backbone.wan.dit import WanDiTConfig
+from openram.models.fast_wam.configuration_fast_wam import FastWAMConfig
+from openram.models.fast_wam.convert_fast_wam_checkpoint import convert_state_dict
+from openram.models.fast_wam.modeling_fast_wam import FastWAMCore
 
 V = WanDiTConfig(hidden_dim=256, ffn_dim=512, text_dim=64, num_heads=2, attn_head_dim=128, num_layers=3)
 C = FastWAMConfig(video=V, action_hidden_dim=128, action_ffn_dim=256, action_dim=7, proprio_dim=8)

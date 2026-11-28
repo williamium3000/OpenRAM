@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 
 import pytest
 import torch
 import torch.distributed as dist
 
-from actionkit.outputs import PolicyOutput
-from actionkit.trainer import train
+from openram.outputs import PolicyOutput
+from openram.trainer import train
 from tests.toy_policy import ToyPolicy, ToyProcessor
 from tests.trainer import toy_recipe
 
@@ -54,12 +55,19 @@ def test_resume_gives_identical_steps(tmp_path):
     assert [[m[k] for k in keys] for m in _metrics(b)] == [[m[k] for k in keys] for m in _metrics(a)]
     assert sorted(p.name for p in (a / "ckpt").iterdir()) == ["step_000007"]  # older training states are pruned
     assert (a / "ckpt" / "step_000007" / ".complete").is_file()
-    assert sorted(p.name for p in (a / "policy").iterdir()) == ["step_000007"]  # exported at the end
+    assert sorted(p.name for p in (a / "policy").iterdir()) == ["step_000007"]
 
     exported = ToyPolicy.from_pretrained(a / "policy" / "step_000007")
     ToyProcessor.from_pretrained(a / "policy" / "step_000007")
     for name, value in _full_state(policy).items():
         assert torch.equal(exported.state_dict()[name], value), name
+
+
+@pytest.mark.parametrize(("save_max", "kept"), [(2, [6, 7]), (None, [2, 4, 6, 7])])
+def test_save_max_keeps_the_newest_saves(tmp_path, save_max, kept):
+    train(*toy_recipe.recipe(str(tmp_path), max_steps=7, save_every=2, save_max=save_max))
+    for sub in ("ckpt", "policy"):
+        assert sorted(p.name for p in (tmp_path / sub).iterdir()) == [f"step_{k:06d}" for k in kept]
 
 
 class _ModeCheckingToy(ToyPolicy):
@@ -136,3 +144,141 @@ def test_worker_draws_are_seeded_by_the_step_their_pass_starts_at(tmp_path):
     assert b[:4] == a[:4]
     assert b[4] not in a  # the resumed pass is seeded by its start step: it does not replay the run's first draws
     assert b[6] == a[6]  # and the next epoch draws as in the uninterrupted run
+
+
+class _UnitToy(ToyPolicy):
+    _fsdp_modules = ("Sequential",)  # obs_encoder and denoiser: FSDP units of their own
+
+
+def test_fsdp_modules_train_as_one_unit(tmp_path):
+    runs = []
+    for cls in (ToyPolicy, _UnitToy):
+        run = tmp_path / cls.__name__
+        args, policy, processor, data = toy_recipe.recipe(str(run), max_steps=6, micro_batches=2)
+        policy = cls(policy.config)
+        train(args, policy, processor, data)
+        runs.append(([[m[k] for k in ("loss", "grad_norm")] for m in _metrics(run)], _full_state(policy)))
+    assert runs[1][0] == runs[0][0]
+    assert all(torch.equal(runs[1][1][k], v) for k, v in runs[0][1].items())
+
+
+def test_hf_warmup_starts_at_lr_zero(tmp_path):
+    run = tmp_path / "run"
+    train(*toy_recipe.recipe(str(run), max_steps=4, hf_warmup=True, min_lr_ratio=0.0))  # 9 steps, warmup ceil(0.9)
+    assert [m["lr"] for m in _metrics(run)] == [0.0, *(3e-3 * (1 + math.cos(math.pi * s / 8)) / 2 for s in (0, 1, 2))]
+
+
+class _Seeded(Exception):
+    pass
+
+
+@pytest.mark.parametrize("seed_per_rank", [True, False])
+def test_seed_per_rank(tmp_path, monkeypatch, seed_per_rank):
+    """Rank r seeds the training RNG with seed + r, or with seed on every rank (HF Trainer's `set_seed`: the ranks then
+    draw the same noise)."""
+    import openram.trainer.trainer as trainer_module
+
+    seeds = []
+
+    def record(seed):
+        seeds.append(seed)
+        raise _Seeded
+
+    monkeypatch.setattr(trainer_module, "_seed", record)
+    monkeypatch.setattr(trainer_module.dist, "get_rank", lambda: 3)
+    args, policy, processor, data = toy_recipe.recipe(str(tmp_path), max_steps=1, seed=7, seed_per_rank=seed_per_rank)
+    with pytest.raises(_Seeded):
+        trainer_module._train(args, policy, processor, data, tmp_path)
+    assert seeds == [10 if seed_per_rank else 7]
+
+
+def test_ema_is_exported_and_resumes(tmp_path):
+    """openpi's EMA (decay * ema + (1 - decay) * weights after each update) is exported instead of the weights, and a
+    resumed run continues it."""
+    args, policy, processor, data = toy_recipe.recipe(str(tmp_path / "one"), max_steps=1, ema_decay=0.75)
+    w0 = {k: v.clone() for k, v in policy.state_dict().items() if not k.startswith("frozen_bias")}
+    train(args, policy, processor, data)
+    w1 = _full_state(policy)  # the weights after the update (the trainer swapped the EMA in for the export)
+    exported = ToyPolicy.from_pretrained(tmp_path / "one" / "policy" / "step_000001").state_dict()
+    for k, v in w0.items():
+        assert torch.equal(exported[k], v * 0.75 + w1[k] * 0.25)  # same ops as the trainer (mul_, add_ alpha)
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    train(*toy_recipe.recipe(str(a), max_steps=5, ema_decay=0.9))
+    train(*toy_recipe.recipe(str(b), max_steps=3, save_every=3, ema_decay=0.9))
+    train(*toy_recipe.recipe(str(b), max_steps=5, ema_decay=0.9))
+    ea = ToyPolicy.from_pretrained(a / "policy" / "step_000005").state_dict()
+    eb = ToyPolicy.from_pretrained(b / "policy" / "step_000005").state_dict()
+    assert all(torch.equal(ea[k], eb[k]) for k in ea)
+
+
+def test_masters_from_unrounded_weights(tmp_path):
+    """`round_master_weights=False`: the fp32 masters start from the policy's own weights, not their bf16 rounding
+    (a zero learning rate leaves them unchanged)."""
+    for rounded in (True, False):
+        args, policy, processor, data = toy_recipe.recipe(str(tmp_path / str(rounded)), max_steps=1, lr=0.0,
+                                                          param_dtype="bfloat16", round_master_weights=rounded)  # fmt: skip
+        w0 = {k: v.clone() for k, v in policy.state_dict().items() if not k.startswith("frozen_bias")}
+        train(args, policy, processor, data)
+        final = _full_state(policy)
+        expected = {k: v.bfloat16().float() if rounded else v for k, v in w0.items()}
+        assert all(torch.equal(final[k], expected[k]) for k in w0)
+
+
+def test_no_master_weights_trains_the_bf16_weights(tmp_path):
+    """`master_weights=False`: AdamW updates the bf16 weights themselves (no fp32 copies)."""
+    for masters in (True, False):
+        args, policy, processor, data = toy_recipe.recipe(str(tmp_path / str(masters)), max_steps=2,
+                                                          param_dtype="bfloat16", master_weights=masters)  # fmt: skip
+        trainable = [k for k, p in policy.named_parameters() if p.requires_grad]
+        train(args, policy, processor, data)
+        final = _full_state(policy)
+        assert {final[k].dtype for k in trainable} == {torch.float32 if masters else torch.bfloat16}
+
+
+def test_float32_kept_modules_are_computed_in_float32(tmp_path):
+    args, policy, processor, data = toy_recipe.recipe(
+        str(tmp_path / "run"), fp32_layer=True, max_steps=2, param_dtype="bfloat16"
+    )
+    train(args, policy, processor, data)
+
+
+def test_lr_groups_give_modules_their_own_lr(tmp_path):
+    run = tmp_path / "run"
+    args, policy, processor, data = toy_recipe.recipe(
+        str(run), max_steps=1, lr=0.0, warmup_ratio=0.0, lr_groups={"obs_encoder": 1e-2}
+    )
+    before = {k: v.clone() for k, v in policy.state_dict().items()}
+    train(args, policy, processor, data)
+    after = _full_state(policy)
+    changed = {k for k in before if not torch.equal(before[k], after[k])}
+    assert changed == {k for k in before if k.startswith("obs_encoder.")}
+
+
+def test_total_steps_sets_the_schedule_and_the_run_length(tmp_path):
+    run = tmp_path / "run"
+    train(*toy_recipe.recipe(str(run), total_steps=5, hf_warmup=True, warmup_ratio=0.2, min_lr_ratio=0.0))
+    lrs = [m["lr"] for m in _metrics(run)]  # 10 samples / batch 4: 3 steps per epoch, 5 steps over 2 epochs
+    assert lrs == [0.0, *(3e-3 * (1 + math.cos(math.pi * s / 4)) / 2 for s in (0, 1, 2, 3))]
+
+
+def test_deepspeed_clipping_formula():
+    """DeepSpeed 0.16.9 ZeRO-1/2 (`scaled_global_norm`, `get_grad_norm_direct`, `unscale_and_clip_grads`): per param
+    group the float64 norms of the gradients, squared, summed, as float32 (summed over ranks), square root; the L2
+    norm over the groups; gradients times 1 / max((norm + 1e-6) / max_norm, 1)."""
+    from openram.trainer.trainer import clip_grad_norm_deepspeed
+
+    g = torch.Generator().manual_seed(0)
+    groups = [[torch.nn.Parameter(torch.zeros(n)) for n in (7, 300)], [torch.nn.Parameter(torch.zeros(50))]]
+    grads = [[torch.randn(p.shape, generator=g) * 3 for p in group] for group in groups]
+    norms = [torch.stack([torch.linalg.vector_norm(x.double()) for x in gs]).square().sum().float().sqrt()
+             for gs in grads]  # fmt: skip
+    norm = torch.linalg.vector_norm(torch.stack(norms))
+    scale = torch.clamp((norm + 1e-6) / 1.0, min=1.0)
+    for group, gs in zip(groups, grads, strict=True):
+        for p, x in zip(group, gs, strict=True):
+            p.grad = x.clone()
+    assert torch.equal(clip_grad_norm_deepspeed(groups, 1.0), norm)
+    for group, gs in zip(groups, grads, strict=True):
+        for p, x in zip(group, gs, strict=True):
+            assert p.grad is not None and torch.equal(p.grad, x.mul_(1.0 / scale))

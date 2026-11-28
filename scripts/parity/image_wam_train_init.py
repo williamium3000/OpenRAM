@@ -3,7 +3,7 @@ from-scratch init, i.e. its video expert as loaded by `Flux2VideoExpert.from_pre
 as loaded by `ActionDiTFlux2.from_pretrained` (bf16) from the `scripts/flux2/preprocess_action_dit_flux2.py` output.
 Run that first, as the reference's `run_train_flux2_klein_imagewam.sh` does (from the ImageWAM repo):
   python scripts/flux2/preprocess_action_dit_flux2.py --model-config configs/model/imagewam_flux2_klein_4b_base.yaml \
-    --flux2-src-path $AK_ROOT/third_party/flux2 --flux2-model-path <klein-base-4b.safetensors> \
+    --flux2-src-path $OPENRAM_ROOT/third_party/flux2 --flux2-model-path <klein-base-4b.safetensors> \
     --variant klein-base-4b --action-dim 7 --output <action_dit_flux2_4b_libero_init.pt> --apply-alpha-scaling true
 
   python scripts/parity/image_wam_train_init.py <action_dit_flux2_4b_libero_init.pt> <report.json>
@@ -23,8 +23,8 @@ from imagewam.models.backbones.action_dit_flux2 import ActionDiTFlux2
 from imagewam.models.backbones.flux2_video_expert import Flux2VideoExpert
 from omegaconf import OmegaConf
 
-from actionkit.models.image_wam import ImageWAMConfig, ImageWAMPolicy
-from actionkit.models.image_wam.convert_image_wam_checkpoint import (
+from openram.models.image_wam import ImageWAMConfig, ImageWAMPolicy
+from openram.models.image_wam.convert_image_wam_checkpoint import (
     DEFAULT_INIT_PREFIXES,
     KLEIN_FILE,
     init_policy_from_flux2,
@@ -35,7 +35,7 @@ def main() -> None:
     init_file, out = sys.argv[1:]
     torch.set_num_threads(16)  # shared server
     models = os.environ["DIFFSYNTH_MODEL_BASE_PATH"]
-    root = f"{os.environ['AK_ROOT']}/third_party"
+    root = f"{os.environ['OPENRAM_ROOT']}/third_party"
     policy = ImageWAMPolicy(ImageWAMConfig())
     init_policy_from_flux2(policy, models)
     ours = policy.core.state_dict()

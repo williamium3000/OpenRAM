@@ -4,7 +4,7 @@ import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
-from actionkit.models.backbone.wan.text_encoder import WanTextEncoder, WanTextEncoderConfig, WanTokenizer
+from openram.models.backbone.wan.text_encoder import WanTextEncoder, WanTextEncoderConfig, WanTokenizer
 
 
 @pytest.fixture(scope="module")

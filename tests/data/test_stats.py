@@ -1,11 +1,11 @@
-"""Tests for `actionkit.data.stats`: normalization-stat (de)serialization and computation."""
+"""Tests for `openram.data.stats`: normalization-stat (de)serialization and computation."""
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
 
-from actionkit.data.stats import compute_min_max, load_norm_stats, save_norm_stats
+from openram.data.stats import compute_min_max, load_norm_stats, save_norm_stats
 from tests.data.test_lerobot import _write_dataset
 
 

@@ -3,12 +3,12 @@
 import pytest
 import torch
 
-from actionkit.models.backbone.flux2.autoencoder import AutoEncoderConfig
-from actionkit.models.backbone.flux2.model import Flux2Config
-from actionkit.models.backbone.qwen3.text_encoder import Qwen3TextEncoderConfig
-from actionkit.models.image_wam.configuration_image_wam import ImageWAMConfig
-from actionkit.models.image_wam.convert_image_wam_checkpoint import convert_state_dict
-from actionkit.models.image_wam.modeling_image_wam import (
+from openram.models.backbone.flux2.autoencoder import AutoEncoderConfig
+from openram.models.backbone.flux2.model import Flux2Config
+from openram.models.backbone.qwen3.text_encoder import Qwen3TextEncoderConfig
+from openram.models.image_wam.configuration_image_wam import ImageWAMConfig
+from openram.models.image_wam.convert_image_wam_checkpoint import convert_state_dict
+from openram.models.image_wam.modeling_image_wam import (
     ActionExpert,
     ImageWAMCore,
     ImageWAMPolicy,

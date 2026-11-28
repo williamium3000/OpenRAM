@@ -125,7 +125,7 @@ files were written by a pre-rename fork (`fastwam.*` targets, wandb project `fas
 - Reference wrapper `scripts/flux2/run_eval_flux2_libero_plus.sh` → `run_libero_manager.py`: `task_sample_ratio=0.2`,
   seed 42: per suite `sorted(random.Random(f"42:{suite}").sample(range(n), ceil(0.2 n)))` → 481 / 504 / 519 / 504 =
   **2008 tasks, 1 trial each** (init state 0); replan 12, horizon 16, osmesa, `num_steps_wait` 30, seed 42.
-  `actionkit.eval.libero.libero_plus_tasks` reproduces the reference's `create_task_file` list exactly (all 2008).
+  `openram.eval.libero.libero_plus_tasks` reproduces the reference's `create_task_file` list exactly (all 2008).
 - Categories: LIBERO-plus's `libero/libero/benchmark/task_classification.json` (per suite, tasks in id order, `id` =
   task id + 1, names = the benchmark's): Camera Viewpoints, Robot Initial States, Language Instructions, Light
   Conditions, Background Textures, Sensor Noise, Objects Layout. In the 2008-task sample: 338 / 276 / 315 / 229 / 225 /
@@ -152,7 +152,7 @@ files were written by a pre-rename fork (`fastwam.*` targets, wandb project `fas
   pip installs of `setup_imagewam_eval.sh`; both our and the reference's runs here use the same env.
 - Run (one GPU; osmesa as the wrapper; full sample = 2008 episodes):
   `MUJOCO_GL=osmesa LP_NUM_THREADS=4 python scripts/eval_libero.py --model image_wam --libero-plus --replan-steps 12
-  --ckpt .../ImageWAM-FLUX.2-4B-LIBERO/model.pt --run-dir ~/actionkit/runs/<exp>` (FastWAM: `--model fast_wam
+  --ckpt .../ImageWAM-FLUX.2-4B-LIBERO/model.pt --run-dir ~/openram/runs/<exp>` (FastWAM: `--model fast_wam
   --sigma-shift 1.0 --libero-plus`, replan 10).
 
 ## LIBERO-Plus closed-loop parity (`scripts/parity/libero_closed_loop.{py,sh} --libero-plus`, <host>, 2026-11-12)
@@ -160,15 +160,23 @@ files were written by a pre-rename fork (`fastwam.*` targets, wandb project `fas
   suites; the 4 Sensor Noise ones are motion blur, levels 3-5). Both sides osmesa, one A100, sim envs
   `imagewam_eval_plus` / `libero_plus`; reference = each repo's own eval functions (ImageWAM with its LIBERO-Plus
   wrapper's overrides, replan 12, `qwen_context_len` 128; FastWAM with the `get_task_init_states` overlay, replan 10,
-  first-frame, `sigma_shift` 1.0); ours = `scripts/eval_libero.py`'s loaders and `actionkit.eval.libero.evaluate`.
+  first-frame, `sigma_shift` 1.0); ours = `scripts/eval_libero.py`'s loaders and `openram.eval.libero.evaluate`.
 - **ImageWAM 4B: 28/28 episodes identical** (success, policy steps, and at every replan the model image sha1,
   normalized proprio, raw actions and executed env actions): 26/28 successes, 5015 steps.
 - **FastWAM optional-IDM: 28/28 identical** (same fields): 22/28 successes, 6177 steps.
 - Throughput in that run (GPU shared by the two parities): ours ~14-15 env steps/s with 10 osmesa workers; the
   reference ~2 steps/s (one process). A full run is ~430k (ImageWAM, ~83% success) / ~630k (FastWAM, ~52%) steps.
 
+## LIBERO full runs (`scripts/eval_libero.py`, osmesa, replan 12, seed 42, 50 trials/task, <host>, 2026-11-20)
+Spatial / Object / Goal / Long, avg (paper 97.2 / 99.2 / 98.8 / 98.4, **98.4**):
+- Released 4B (`model.pt`): 98.0 / 99.8 / 98.4 / 96.2, **98.1**; 4.6 h.
+- Trained by us (`runs/imagewam_libero_r1/policy/step_034720`, full 10-epoch recipe): 97.6 / 99.4 / 98.0 / 96.0,
+  **97.8**; 5.3 h. Within 0.3 of the released ckpt under the same protocol (every suite within 0.4).
+
 ## LIBERO-Plus full runs (ours, `scripts/eval_libero.py --libero-plus`, osmesa, 16 workers, <host>, 2026-11-12)
 All 2008 sampled tasks, 1 trial each. Camera / Robot / Language / Light / Background / Noise / Layout, category mean:
+- ImageWAM 4B trained by us (`runs/imagewam_libero_r1`, step 34720, same settings; 2026-11-20): 79.0 / 50.4 / 88.6 /
+  97.4 / 84.9 / 92.1 / 81.7, **82.0** (released 83.3); episode-weighted 82.0; 5.0 h.
 - ImageWAM 4B released (replan 12, text len 128): 82.5 / 49.6 / 91.1 / 96.1 / 87.1 / 95.3 / 81.3, **83.3** (paper
   80.8 / 50.3 / 91.4 / 98.1 / 85.5 / 93.8 / 80.5, 83.1); episode-weighted 83.5; 5.2 h.
 - FastWAM optional-IDM released (replan 10, `sigma_shift` 1.0): 32.8 / 60.1 / 81.3 / 90.4 / 58.2 / 42.2 / 75.4,
@@ -231,7 +239,7 @@ All 2008 sampled tasks, 1 trial each. Camera / Robot / Language / Light / Backgr
 - `model.pt` block aliases (`mixtures.video.{double,single}_blocks.*`) share storage with
   `mixtures.video.transformer.*` (checked), so dropping them loses nothing.
 
-## Port (actionkit)
+## Port (openram)
 - `models/backbone/flux2/` (FLUX.2 @50fe516, Apache-2.0: blocks split into `qkv`/`post`, `head_dim` decoupled from
   hidden for the action expert; AE incl. decoder), `models/backbone/qwen3/` (transformers 4.51.3 Qwen3, first
   `max(output_layers)` layers, SDPA with transformers' additive padded-causal mask; `tokenizers` + fixed chat-template
@@ -251,7 +259,7 @@ All 2008 sampled tasks, 1 trial each. Camera / Robot / Language / Light / Backgr
   same-named FLUX.2 tensor `resize_like`-d, FastWAM's arithmetic), `augment` in `processing_image_wam.py`
   (`VideoAugmentation` with the LIBERO parameters, same torchvision ops and RNG draws; `ImageWAMConfig.augment_p`),
   `recipes/image_wam_libero.py`. Prompts are encoded online by Qwen3 in each micro-batch (no cache).
-- torchvision 0.22.1 in both server envs (`actionkit`, `imagewam_ref`); the data parity ran our processor in the latter.
+- torchvision 0.22.1 in both server envs (`openram`, `imagewam_ref`); the data parity ran our processor in the latter.
 - Augmentation RNG under our trainer: the processor runs in the dataloader workers, seeded `base + worker id` with
   `base` drawn per pass from a generator seeded `hash((seed, rank, first step of the pass))`: distinct per rank, worker
   and epoch, deterministic; a run resumed mid-epoch draws differently from an uninterrupted one until the next epoch

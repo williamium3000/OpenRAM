@@ -1,7 +1,7 @@
-"""Parity of actionkit's Wan2.2 VAE / UMT5 text encoder + tokenizer with FastWAM's, loaded by FastWAM's own loader.
+"""Parity of openram's Wan2.2 VAE / UMT5 text encoder + tokenizer with FastWAM's, loaded by FastWAM's own loader.
 
-Run on a GPU server in the reference env (has both `fastwam` and `actionkit`):
-    source ~/actionkit/env.sh fastwam_ref && python scripts/parity/wan_components.py
+Run on a GPU server in the reference env (has both `fastwam` and `openram`):
+    source ~/openram/env.sh fastwam_ref && python scripts/parity/wan_components.py
 Weights come from $DIFFSYNTH_MODEL_BASE_PATH (<repo_id>/<file>). Exits 1 unless every diff is exactly 0.
 """
 
@@ -13,8 +13,8 @@ from fastwam.models.wan22.helpers.loader import _load_registered_model, _resolve
 from fastwam.models.wan22.wan_video_text_encoder import HuggingfaceTokenizer
 from safetensors.torch import load_file
 
-from actionkit.models.backbone.wan.text_encoder import WanTextEncoder, WanTextEncoderConfig, WanTokenizer
-from actionkit.models.backbone.wan.vae import WanVAE
+from openram.models.backbone.wan.text_encoder import WanTextEncoder, WanTextEncoderConfig, WanTokenizer
+from openram.models.backbone.wan.vae import WanVAE
 
 PROMPTS = [
     f"A video recorded from a robot's point of view executing the following instruction: {task}"

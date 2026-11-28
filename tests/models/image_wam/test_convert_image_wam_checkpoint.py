@@ -7,13 +7,13 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from actionkit.models.image_wam.convert_image_wam_checkpoint import (
+from openram.models.image_wam.convert_image_wam_checkpoint import (
     DEFAULT_INIT_PREFIXES,
     KLEIN_FILE,
     init_policy_from_flux2,
     resize_like,
 )
-from actionkit.models.image_wam.modeling_image_wam import ImageWAMPolicy
+from openram.models.image_wam.modeling_image_wam import ImageWAMPolicy
 from tests.models.image_wam.test_modeling_image_wam import TINY
 
 BF16 = torch.bfloat16

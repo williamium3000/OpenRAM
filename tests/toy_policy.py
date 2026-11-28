@@ -12,13 +12,13 @@ from typing import Any, ClassVar, Literal
 import torch
 from torch import nn
 
-from actionkit.configuration_utils import PolicyConfig
-from actionkit.data.requirements import DataRequirements
-from actionkit.data.stats import NormStats
-from actionkit.modeling_utils import PreTrainedPolicy, randn_tensor
-from actionkit.models import auto
-from actionkit.outputs import ActionOutput, PolicyCapabilities, PolicyOutput, RolloutTrace
-from actionkit.processing_utils import PolicyProcessor
+from openram.configuration_utils import PolicyConfig
+from openram.data.requirements import DataRequirements
+from openram.data.stats import NormStats
+from openram.modeling_utils import PreTrainedPolicy, randn_tensor
+from openram.models import auto
+from openram.outputs import ActionOutput, PolicyCapabilities, PolicyOutput, RolloutTrace
+from openram.processing_utils import PolicyProcessor
 
 
 @dataclasses.dataclass(kw_only=True, frozen=True)

@@ -1,8 +1,8 @@
-"""ImageWAM inference parity: reference ImageWAM vs actionkit `ImageWAMPolicy` on the released checkpoint, stage by stage.
+"""ImageWAM inference parity: reference ImageWAM vs openram `ImageWAMPolicy` on the released checkpoint, stage by stage.
 
-Runs on a GPU server in the `imagewam_ref` env, where both `imagewam` and `actionkit` import:
-  python scripts/parity/image_wam.py --inputs ~/actionkit/runs/parity/libero_inputs.pt \
-      --ckpt ~/actionkit/models/yuyangalin/ImageWAM-FLUX.2-4B-LIBERO/model.pt --out report.json
+Runs on a GPU server in the `imagewam_ref` env, where both `imagewam` and `openram` import:
+  python scripts/parity/image_wam.py --inputs ~/openram/runs/parity/libero_inputs.pt \
+      --ckpt ~/openram/models/yuyangalin/ImageWAM-FLUX.2-4B-LIBERO/model.pt --out report.json
 `--inputs` holds `image` uint8 [N, 3, 224, 448] (main | wrist, 224x224 each), `state` float [N, 8], `task` list[str]
 (scripts/parity/dump_libero_inputs.py): the same layout ImageWAM's LIBERO eval feeds (`_obs_to_model_input`).
 The reference is built and loaded as `experiments/libero/eval_libero_single.py` does (config `sim_libero_omnigen2`,
@@ -28,10 +28,10 @@ from hydra import compose, initialize_config_dir
 from hydra.utils import get_method, instantiate
 from omegaconf import OmegaConf
 
-from actionkit.models.backbone.qwen3.text_encoder import Qwen3Tokenizer
-from actionkit.models.image_wam.configuration_image_wam import ImageWAMConfig
-from actionkit.models.image_wam.convert_image_wam_checkpoint import released_policy_state_dict
-from actionkit.models.image_wam.modeling_image_wam import ImageWAMPolicy, image_ids, mot_attention_mask, pack
+from openram.models.backbone.qwen3.text_encoder import Qwen3Tokenizer
+from openram.models.image_wam.configuration_image_wam import ImageWAMConfig
+from openram.models.image_wam.convert_image_wam_checkpoint import released_policy_state_dict
+from openram.models.image_wam.modeling_image_wam import ImageWAMPolicy, image_ids, mot_attention_mask, pack
 
 SEED = 42  # the eval passes cfg.seed to every infer_action call
 
@@ -44,7 +44,7 @@ def max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
 
 def build_reference(models: str, ckpt: str):
     """`eval_single_process`: compose the eval config, resolve / filter the model config, instantiate, load."""
-    root = f"{os.environ['AK_ROOT']}/third_party"
+    root = f"{os.environ['OPENRAM_ROOT']}/third_party"
     overrides = [
         "task=libero_flux2_klein_4b_base_imagewam",
         f"model.flux2_src_path={root}/flux2",

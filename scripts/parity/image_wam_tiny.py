@@ -1,6 +1,6 @@
 """ImageWAM port check without GPUs or weight downloads, in the `imagewam_ref` env (has `imagewam`, `transformers` and
-`actionkit`):
-    source ~/actionkit/env.sh imagewam_ref && CUDA_VISIBLE_DEVICES= python scripts/parity/image_wam_tiny.py
+`openram`):
+    source ~/openram/env.sh imagewam_ref && CUDA_VISIBLE_DEVICES= python scripts/parity/image_wam_tiny.py
 
 1. Qwen3 text encoder: tiny random transformers `Qwen3ForCausalLM` (saved, reloaded through our loader) vs ours.
 2. Tokenizer + chat template on the real Qwen3-4B tokenizer.json, vs the reference `_encode_flux2_prompts` code.
@@ -35,20 +35,20 @@ from imagewam.models.backbones.mot import MoT  # noqa: E402
 from safetensors import safe_open  # noqa: E402
 from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM  # noqa: E402
 
-import actionkit.models.backbone.qwen3.text_encoder as qwen3_module  # noqa: E402
-import actionkit.models.image_wam.convert_image_wam_checkpoint as convert_module  # noqa: E402
-from actionkit.modeling_utils import randn_tensor  # noqa: E402
-from actionkit.models.backbone.flux2.autoencoder import AutoEncoder, AutoEncoderConfig  # noqa: E402
-from actionkit.models.backbone.flux2.model import Flux2Config  # noqa: E402
-from actionkit.models.backbone.qwen3.text_encoder import (  # noqa: E402
+import openram.models.backbone.qwen3.text_encoder as qwen3_module  # noqa: E402
+import openram.models.image_wam.convert_image_wam_checkpoint as convert_module  # noqa: E402
+from openram.modeling_utils import randn_tensor  # noqa: E402
+from openram.models.backbone.flux2.autoencoder import AutoEncoder, AutoEncoderConfig  # noqa: E402
+from openram.models.backbone.flux2.model import Flux2Config  # noqa: E402
+from openram.models.backbone.qwen3.text_encoder import (  # noqa: E402
     Qwen3TextEncoder,
     Qwen3TextEncoderConfig,
     Qwen3Tokenizer,
     load_qwen3_state_dict,
 )
-from actionkit.models.image_wam.configuration_image_wam import ImageWAMConfig  # noqa: E402
-from actionkit.models.image_wam.convert_image_wam_checkpoint import convert_state_dict  # noqa: E402
-from actionkit.models.image_wam.modeling_image_wam import (  # noqa: E402
+from openram.models.image_wam.configuration_image_wam import ImageWAMConfig  # noqa: E402
+from openram.models.image_wam.convert_image_wam_checkpoint import convert_state_dict  # noqa: E402
+from openram.models.image_wam.modeling_image_wam import (  # noqa: E402
     ImageWAMCore,
     ImageWAMPolicy,
     image_ids,
@@ -93,7 +93,7 @@ def qwen3():
     g = torch.Generator().manual_seed(1)
     ids = torch.randint(0, 1000, (3, 40), generator=g)
     mask = (torch.arange(40)[None] < torch.tensor([[40], [25], [7]])).long()
-    with tempfile.TemporaryDirectory(dir=os.environ["AK_ROOT"] + "/cache") as tmp:
+    with tempfile.TemporaryDirectory(dir=os.environ["OPENRAM_ROOT"] + "/cache") as tmp:
         ref32.save_pretrained(tmp, max_shard_size="200KB")  # sharded + index, like Qwen/Qwen3-4B
         sd = load_qwen3_state_dict(tmp, ours_cfg)
         for dtype in DTYPES:

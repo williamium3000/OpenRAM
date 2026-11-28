@@ -1,4 +1,4 @@
-"""Tests for `actionkit.configuration_utils.PolicyConfig`.
+"""Tests for `openram.configuration_utils.PolicyConfig`.
 
 The config base class is a strict, typed dataclass: unknown keys, missing required fields and
 model_type mismatches must fail loudly (design principle P1/P4).
@@ -10,8 +10,8 @@ from typing import ClassVar, Literal
 
 import pytest
 
-from actionkit.configuration_utils import PolicyConfig
-from actionkit.data.requirements import DataRequirements
+from openram.configuration_utils import PolicyConfig
+from openram.data.requirements import DataRequirements
 
 
 @dataclasses.dataclass(kw_only=True, frozen=True)
@@ -119,7 +119,13 @@ def test_save_and_from_pretrained(tmp_path):
     assert (tmp_path / "config.json").is_file()
     on_disk = json.loads((tmp_path / "config.json").read_text())
     assert on_disk["model_type"] == "dummy_cfg"
-    assert "actionkit_version" in on_disk
+    assert "openram_version" in on_disk
+    assert _DummyConfig.from_pretrained(tmp_path) == cfg
+
+
+def test_configs_saved_before_the_rename_load(tmp_path):
+    cfg = _DummyConfig(action_dim=5, mode="b")
+    (tmp_path / "config.json").write_text(json.dumps({**cfg.to_dict(), "actionkit_version": "0.0.1"}))
     assert _DummyConfig.from_pretrained(tmp_path) == cfg
 
 

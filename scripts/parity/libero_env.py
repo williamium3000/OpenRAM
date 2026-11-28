@@ -1,13 +1,13 @@
-"""LIBERO env adapter parity: actionkit's adapter + FastWAM processor vs the FastWAM reference eval's own functions
+"""LIBERO env adapter parity: openram's adapter + FastWAM processor vs the FastWAM reference eval's own functions
 (experiments/libero/eval_libero_single.py @7faa711) on the same simulator observations. Two steps, on the server:
 
 1. dump, in the LIBERO env (it has FastWAM and LIBERO, like the reference eval env):
-     CUDA_VISIBLE_DEVICES=3 ~/actionkit/envs/libero/bin/sim-python scripts/parity/libero_env.py dump --out <file.pt>
+     CUDA_VISIBLE_DEVICES=3 ~/openram/envs/libero/bin/sim-python scripts/parity/libero_env.py dump --out <file.pt>
    Runs reference episodes (its env, reset, wait steps, action conversion) with random normalized action chunks and
    stores, per replan: the reference's model inputs (`_obs_to_model_input`), state, resized cameras, denormalized and
    executed actions, and our `canonical_obs` / `env_action`. Then replays the same actions through our `LiberoEnv`
    and stores its observations (same process, so MuJoCo is deterministic).
-2. compare, in the actionkit env: python scripts/parity/libero_env.py compare --dump <file.pt>
+2. compare, in the openram env: python scripts/parity/libero_env.py compare --dump <file.pt>
    Runs our processor (`mode="infer"`, `postprocess_actions`) on our observations and compares everything.
 """
 
@@ -21,19 +21,19 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from actionkit.envs import libero
+from openram.envs import libero
 
 TASKS = [(s, i) for s in ("libero_spatial", "libero_object", "libero_goal", "libero_10") for i in range(10)]
 TRIALS, CHUNKS, REPLAN = (0, 1), 2, 10
 TASK_CONFIG = "libero_optional_idm_2cam224_1e-4"
-STATS = os.path.expanduser("~/actionkit/models/yuanty/fastwam/libero_optional_idm_2cam224_dataset_stats.json")
+STATS = os.path.expanduser("~/openram/models/yuanty/fastwam/libero_optional_idm_2cam224_dataset_stats.json")
 
 
 def dump(out: str) -> None:
     from hydra import compose, initialize_config_dir
     from hydra.utils import instantiate
 
-    root = f"{os.environ['AK_ROOT']}/third_party/FastWAM"
+    root = f"{os.environ['OPENRAM_ROOT']}/third_party/FastWAM"
     sys.path[:0] = [root, f"{root}/experiments/libero"]
     from experiments.libero import eval_libero_single as ref
     from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json
@@ -99,10 +99,10 @@ def dump(out: str) -> None:
 
 
 def compare(path: str) -> None:
-    from actionkit.modeling_utils import randn_tensor
-    from actionkit.models.fast_wam.configuration_fast_wam import FastWAMConfig
-    from actionkit.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
-    from actionkit.models.fast_wam.processing_fast_wam import FastWAMProcessor
+    from openram.modeling_utils import randn_tensor
+    from openram.models.fast_wam.configuration_fast_wam import FastWAMConfig
+    from openram.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
+    from openram.models.fast_wam.processing_fast_wam import FastWAMProcessor
 
     models = os.environ["DIFFSYNTH_MODEL_BASE_PATH"]
     tokenizer = f"{models}/Wan-AI/Wan2.1-T2V-1.3B/google/umt5-xxl/tokenizer.json"

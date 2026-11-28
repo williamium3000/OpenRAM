@@ -6,14 +6,32 @@ import dataclasses
 
 import torch
 
-from actionkit.trainer import TrainingArguments
+from openram.trainer import TrainingArguments
 from tests.toy_policy import ToyConfig, ToyPolicy, ToyProcessor, make_toy_samples, make_toy_stats
 
 
-def recipe(output_dir: str, num_samples: int = 10, **overrides):
+class Fp32DenoiserPolicy(ToyPolicy):
+    """Keeps the denoiser's first layer in float32 under `to_dtype`, and checks the dtypes it is computed in."""
+
+    def to_dtype(self, dtype):
+        super().to_dtype(dtype)
+        self.denoiser[0].float()
+        return self
+
+    def forward(self, **inputs):
+        assert self.denoiser[0].weight.dtype == torch.float32 and self.denoiser[2].weight.dtype == torch.bfloat16
+        return super().forward(**{k: v.bfloat16() if v.is_floating_point() else v for k, v in inputs.items()})
+
+    def _velocity(self, x_t, t, feat):
+        b = x_t.shape[0]
+        h = self.denoiser[0](torch.cat([x_t.reshape(b, -1), t.reshape(b, 1), feat], dim=-1).float())
+        return self.denoiser[1:](h.bfloat16()).reshape_as(x_t)
+
+
+def recipe(output_dir: str, num_samples: int = 10, fp32_layer: bool = False, **overrides):
     config = ToyConfig()
     torch.manual_seed(0)  # same frozen weights in every run (they are not checkpointed)
-    policy = ToyPolicy(config)
+    policy = (Fp32DenoiserPolicy if fp32_layer else ToyPolicy)(config)
     args = TrainingArguments(
         output_dir=output_dir,
         batch_size=4,

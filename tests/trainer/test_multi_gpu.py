@@ -1,5 +1,6 @@
 """The trainer CLI under torchrun with 2 ranks (2 micro-batches, 2 dataloader workers): a run, and a resume that
-reproduces it exactly. On 2 GPUs (NCCL, bf16 compute, fp32 sharded master weights) and on CPU (gloo)."""
+reproduces it exactly. On 2 GPUs (NCCL, bf16 compute, fp32 sharded master weights, a float32-kept layer replicated,
+EMA) and on CPU (gloo)."""
 
 from __future__ import annotations
 
@@ -16,9 +17,10 @@ from safetensors.torch import load_file
 
 def _run(output_dir, max_steps: int, device: str, *extra: str) -> None:
     cmd = [sys.executable, "-m", "torch.distributed.run", "--nproc-per-node", "2", "--master-port", "29531"]
-    cmd += ["-m", "actionkit.trainer", "tests/trainer/toy_recipe.py", f"output_dir={output_dir}"]
+    cmd += ["-m", "openram.trainer", "tests/trainer/toy_recipe.py", f"output_dir={output_dir}"]
     dtype = "bfloat16" if device == "cuda" else "float32"
     cmd += [f"max_steps={max_steps}", f"param_dtype={dtype}", "micro_batches=2", "num_workers=2", "num_samples=50"]
+    cmd += ["fp32_layer=True", "ema_decay=0.9"] if device == "cuda" else []
     env = os.environ | ({} if device == "cuda" else {"CUDA_VISIBLE_DEVICES": ""})
     subprocess.run([*cmd, *extra], check=True, cwd=Path(__file__).parents[2], env=env)
 
@@ -52,3 +54,46 @@ def test_two_rank_run_and_resume(tmp_path, device):
     assert all(m[2] > 0 for m in _metrics(a))  # gradients reach the shards
     wa, wb = (load_file(r / "policy" / "step_000012" / "model.safetensors") for r in (a, b))
     assert all(torch.equal(wa[k], wb[k]) for k in wa)
+    if device == "cuda":  # the replicated float32 layer is exported in the compute dtype too
+        assert wa["denoiser.0.weight"].dtype == torch.bfloat16
+
+
+class _Wide(torch.nn.Module):
+    """A Linear 512 -> 1024 -> 7 policy stand-in: 532487 parameters, one FSDP group."""
+
+    _fsdp_modules = ()
+
+    def __init__(self):
+        super().__init__()
+        self.net = torch.nn.Sequential(torch.nn.Linear(512, 1024), torch.nn.Linear(1024, 7))
+
+    def to_dtype(self, dtype):
+        return self.to(dtype)
+
+    def forward(self, x):
+        return self.net(x).abs().mean()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_one_gpu_gradients_are_complete(tmp_path):
+    """On one NCCL rank, NCCL's AVG reduce-scatter leaves the last 7 of 532487 gradient elements (the last bias)
+    unwritten; the trainer's `shard` must not lose them (it reduces with SUM there)."""
+    import copy
+
+    import torch.distributed as dist
+    from torch.distributed.tensor import DTensor
+
+    from openram.trainer.trainer import shard
+
+    dist.init_process_group("nccl", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
+    try:
+        policy = _Wide()
+        plain = copy.deepcopy(policy).cuda()
+        x = torch.randn(32, 512, device="cuda")
+        shard(policy, torch.float32, torch.device("cuda"))  # pyright: ignore[reportArgumentType]
+        policy(x).backward()
+        plain(x).backward()
+        for p, q in zip(policy.parameters(), plain.parameters(), strict=True):
+            assert isinstance(p.grad, DTensor) and q.grad is not None and torch.equal(p.grad.to_local(), q.grad)
+    finally:
+        dist.destroy_process_group()

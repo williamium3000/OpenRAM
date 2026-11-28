@@ -7,10 +7,10 @@ import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
-from actionkit.data.schema import strip_targets, validate_sample
-from actionkit.models.auto import AutoProcessor
-from actionkit.models.fast_wam import FastWAMConfig, FastWAMProcessor
-from actionkit.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
+from openram.data.schema import strip_targets, validate_sample
+from openram.models.auto import AutoProcessor
+from openram.models.fast_wam import FastWAMConfig, FastWAMProcessor
+from openram.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
 
 CONFIG = dataclasses.replace(FastWAMConfig(), image_size=(8, 8), text_len=12)
 RAW = 16  # raw camera resolution

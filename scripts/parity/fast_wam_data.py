@@ -1,10 +1,10 @@
 """FastWAM data parity: the reference RobotVideoDataset + FastWAMProcessor (LeRobot v2.1 copy, configs/data/
-libero_2cam.yaml) vs our LeRobotDataset + `actionkit.data.libero` + FastWAMProcessor (v3 copy), on fixed
+libero_2cam.yaml) vs our LeRobotDataset + `openram.data.libero` + FastWAMProcessor (v3 copy), on fixed
 (suite, episode, frame) samples. Exit 1 unless every model input is bit-identical.
 
-Two steps, because torchcodec does not load in the fastwam_ref env (and `tokenizers` is missing in the actionkit env):
-  source ~/actionkit/env.sh             && python scripts/parity/fast_wam_data.py dump    <data> <out.pt>
-  source ~/actionkit/env.sh fastwam_ref && python scripts/parity/fast_wam_data.py compare <data> <out.pt> <stats.json>
+Two steps, because torchcodec does not load in the fastwam_ref env (and `tokenizers` is missing in the openram env):
+  source ~/openram/env.sh             && python scripts/parity/fast_wam_data.py dump    <data> <out.pt>
+  source ~/openram/env.sh fastwam_ref && python scripts/parity/fast_wam_data.py compare <data> <out.pt> <stats.json>
 `<data>` holds lerobot_v30/<suite>_no_noops_lerobot (v3) and <suite>_no_noops_lerobot (v2.1); `dump` writes our
 canonical samples, `compare` runs both processors. `compare` also reports (no pass / fail) the reference LIBERO eval
 preprocessing (PIL resize, bf16 scaling) vs ours on a 256x256 stand-in for a simulator render.
@@ -19,9 +19,9 @@ from pathlib import Path
 
 import torch
 
-from actionkit.data import libero
-from actionkit.data.requirements import DataRequirements
-from actionkit.data.schema import strip_targets, validate_sample
+from openram.data import libero
+from openram.data.requirements import DataRequirements
+from openram.data.schema import strip_targets, validate_sample
 
 # (suite, episode, frame); a negative frame counts from the episode end. Covers episode start / end and padding of
 # actions and future frames (-33: none, -32: only the last video frame, -1: everything after t).
@@ -37,7 +37,7 @@ SAMPLES = [
     ("libero_10", 1, 100),
     ("libero_10", 25, -5),
 ]
-# = FastWAMConfig().data_requirements(), checked in `compare` (actionkit.models.fast_wam needs `tokenizers`).
+# = FastWAMConfig().data_requirements(), checked in `compare` (openram.models.fast_wam needs `tokenizers`).
 REQ = DataRequirements(
     fps=None,
     obs_offsets=(0,),
@@ -49,7 +49,7 @@ REQ = DataRequirements(
 
 
 def dump(data: str, out: str) -> None:
-    from actionkit.data.lerobot import LeRobotDataset
+    from openram.data.lerobot import LeRobotDataset
 
     records, datasets = [], {}
     for suite, episode, frame in SAMPLES:
@@ -115,8 +115,8 @@ def compare(data: str, dump_path: str, stats_json: str) -> None:
     from hydra.utils import instantiate
     from omegaconf import OmegaConf
 
-    from actionkit.models.fast_wam import FastWAMConfig, FastWAMProcessor
-    from actionkit.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
+    from openram.models.fast_wam import FastWAMConfig, FastWAMProcessor
+    from openram.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats
 
     config = FastWAMConfig()
     assert config.data_requirements() == REQ
@@ -126,7 +126,7 @@ def compare(data: str, dump_path: str, stats_json: str) -> None:
     ref_tokenizer = HuggingfaceTokenizer(umt5, seq_len=config.text_len, clean="whitespace")
     misc.register_work_dir(str(Path(dump_path).parent / "fastwam_ref_work"))  # RobotVideoDataset writes stats here
     cfg = OmegaConf.create(
-        {"data": OmegaConf.load(f"{os.environ['AK_ROOT']}/third_party/FastWAM/configs/data/libero_2cam.yaml")}
+        {"data": OmegaConf.load(f"{os.environ['OPENRAM_ROOT']}/third_party/FastWAM/configs/data/libero_2cam.yaml")}
     )
 
     datasets, worst, failed = {}, {}, False

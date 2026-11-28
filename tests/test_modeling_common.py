@@ -12,13 +12,13 @@ from typing import Any, ClassVar
 import pytest
 import torch
 
-from actionkit.configuration_utils import PolicyConfig
-from actionkit.data.requirements import DataRequirements
-from actionkit.data.schema import strip_targets, validate_sample
-from actionkit.data.stats import NormStats
-from actionkit.modeling_utils import PreTrainedPolicy
-from actionkit.models.auto import AutoPolicy, AutoProcessor
-from actionkit.processing_utils import PolicyProcessor
+from openram.configuration_utils import PolicyConfig
+from openram.data.requirements import DataRequirements
+from openram.data.schema import strip_targets, validate_sample
+from openram.data.stats import NormStats
+from openram.modeling_utils import PreTrainedPolicy
+from openram.models.auto import AutoPolicy, AutoProcessor
+from openram.processing_utils import PolicyProcessor
 
 
 class PolicyTesterMixin:
@@ -50,6 +50,10 @@ class PolicyTesterMixin:
 
     def get_samples(self, config: PolicyConfig, n: int) -> list[dict[str, Any]]:
         raise NotImplementedError
+
+    def get_processor(self, config: PolicyConfig) -> PolicyProcessor:
+        """Override when the processor needs more than config and stats (e.g. a tokenizer file)."""
+        return self.processor_class(config, stats=self.get_stats(config))
 
     def expected_action_shape(self, config: PolicyConfig, batch_size: int) -> tuple[int, ...]:
         raise NotImplementedError
@@ -86,7 +90,7 @@ class PolicyTesterMixin:
         torch.manual_seed(0)
         config = self.get_config()
         policy = self.policy_class(config)
-        processor = self.processor_class(config, stats=self.get_stats(config))
+        processor = self.get_processor(config)
         samples = self.get_samples(config, self.batch_size)
         return policy, processor, samples
 

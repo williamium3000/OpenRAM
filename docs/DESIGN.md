@@ -6,7 +6,7 @@
 > `lab_vla_and_rl.md`（InternVLA/X-VLA/RDT/wall-x/Galaxea/MolmoAct/Being-H/Xiaomi + RLinf/SimpleVLA-RL）、
 > `wam_repos.md`（OpenWAM×2/FastWAM/LingBot-VA/DreamZero/Cosmos Policy/GigaWorld/Motus/GE-Act/UVA/UWM/VPP/Faster-WAM 等）、
 > `infra.md`（数据格式、视频 DiT 训练 infra、评测 harness、配置与复现）。
-> 包名暂用 `actionkit`（占位，待定）。
+> 包名 `openram`（2026-11-28 由占位名 `actionkit` 改定）。
 
 ---
 
@@ -50,7 +50,7 @@
 ## 2. 整体架构
 
 ```
-actionkit/
+openram/
 ├── data/            # 原始 episode → 训练样本
 │   ├── store/       #   LeRobot-v3 布局 reader（自写；整数帧索引；元数据校验）
 │   ├── embodiment/  #   具名槽位 action/state spec + dim mask + 控制频率
@@ -116,9 +116,20 @@ embodiment_id, instruction, episode_id, frame_index   # provenance，用于干�
 - 全局索引 = (dataset, episode, anchor_frame)，由 `(seed, epoch)` 决定的置换；resume 状态只有 `(epoch, offset)`，套 `StatefulDataLoader`；拓扑（world size）变化时显式报错或重分片（LeRobot 做法）。
 - 每 rank 取互斥分片；数据 shuffle seed 全局一致，而噪声 / timestep RNG 按 `(seed, rank, step)` 派生。
 
-**Norm stats**：按 embodiment 计算，默认 q01/q99，用直方图存储（可正确合并，避免 LeRobot "分位数取 min/max 包络" 的问题）；**绝不写回数据集目录**（InternVLA-M1 / GR00T / StarVLA 都这样做过）；只存进 run 目录与 ckpt，带数据指纹。附一个 `actionkit stats check` 工具（openpi #1025 的提议）。
+**Norm stats**：按 embodiment 计算，默认 q01/q99，用直方图存储（可正确合并，避免 LeRobot "分位数取 min/max 包络" 的问题）；**绝不写回数据集目录**（InternVLA-M1 / GR00T / StarVLA 都这样做过）；只存进 run 目录与 ckpt，带数据指纹。附一个 `openram stats check` 工具（openpi #1025 的提议）。
 
-**视频解码**：torchcodec CPU 解码在 dataloader worker 里，批量 `get_frames_at`、decoder LRU 缓存、解码时 resize。训练副本重编码为短 GOP、无 B 帧、H.264（A100 NVDEC 不支持 AV1，torchcodec #1609）。
+**视频解码**：torchcodec CPU 解码在 dataloader worker 里，批量 `get_frames_at`、decoder LRU 缓存、解码时 resize。
+
+**训练副本**（`scripts/convert_lerobot_v2_to_v30.py`）：
+- **无损**（默认；要求与原始帧逐像素一致时，如复现）：FFV1，`-pix_fmt gbrp -g 1`（mkv）。必须用 RGB 像素格式：libx264 qp0 + yuv444p 仍差到 2，yuv420p crf18 差到 28。另一个也逐像素一致的是 libx264rgb `-qp 0 -pix_fmt rgb24 -bf 0 -g 16`（mp4），但随机访问慢。`tests/data/test_lossless_video.py` 在每台机器上守住 ffmpeg / torchcodec 的逐像素解码。
+- **有损 H.264**（短 GOP、无 B 帧；A100 NVDEC 不支持 AV1，torchcodec #1609）：只在不要求逐像素一致时用。
+- 实测（2026-11-23，<host>，`physical-intelligence/libero` 的 v2.0 PNG → v3.0；273,465 帧 × 2 相机，与 PNG（PIL 解码）全量逐帧比对 0 处不一致）：
+
+| 存储 | 大小 | 转换（8 进程） | 随机访问（ms / 样本，2 相机） | DataLoader（样本/s，8 worker，batch 32）π0.5 / VLA-0 |
+|---|---|---|---|---|
+| v2.0 PNG in parquet | 33 GB | – | 18.1 | 252 / 145 |
+| v3.0 FFV1 gbrp, `-g 1` | 20 GB | 6.0 min | 16.1 | 891 / 268 |
+| v3.0 libx264rgb qp0, `-g 16` | 21 GB | 12.3 min | 71.9 | 128 / 98 |
 
 **缓存**：
 - Text embedding：**默认缓存**，按 instruction 字符串去重（FastWAM 报告在线 T5 约损失 10% 吞吐）。

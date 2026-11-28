@@ -5,11 +5,11 @@ emulations of the step:
   bf16 params and gradients, float32 master weights updated by torch AdamW, then rounded back to bf16;
   with and without clipping the global gradient norm to 1.0 (DeepSpeed's formula).
 Prints the DeepSpeed facts (dtypes, clipping, optimizer) and which emulation matches bit for bit over a few steps.
-Runs in the `fastwam_ref` env on one GPU (or in `imagewam_ref` from ~/actionkit/third_party/ImageWAM, whose
+Runs in the `fastwam_ref` env on one GPU (or in `imagewam_ref` from ~/openram/third_party/ImageWAM, whose
 launch configs are identical):
-  cd ~/actionkit/third_party/FastWAM && CUDA_VISIBLE_DEVICES=0 accelerate launch \
+  cd ~/openram/third_party/FastWAM && CUDA_VISIBLE_DEVICES=0 accelerate launch \
     --config_file scripts/accelerate_configs/accelerate_zero1_ds.yaml --num_processes 1 \
-    ~/actionkit/repo/scripts/parity/fast_wam_train_ds.py <report.json>
+    ~/openram/repo/scripts/parity/fast_wam_train_ds.py <report.json>
 """
 
 from __future__ import annotations

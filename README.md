@@ -1,6 +1,6 @@
-# actionkit
+# OpenRAM
 
-A general training framework for action models (World Action Models, VLAs, diffusion policies, VLM-as-policy).
+A fully open-sourced codebase for modular robot action model pretraining and fine-tuning: World Action Models, VLAs, diffusion policies and VLM-as-policy. Package: `openram`.
 Design: `docs/DESIGN.md`. Implementation plan: `docs/IMPLEMENTATION_PLAN.md`.
 
 ```bash

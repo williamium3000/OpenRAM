@@ -2,9 +2,9 @@
 
 import torch
 
-from actionkit.data import libero
-from actionkit.data.requirements import DataRequirements
-from actionkit.data.schema import validate_sample
+from openram.data import libero
+from openram.data.requirements import DataRequirements
+from openram.data.schema import validate_sample
 
 REQ = DataRequirements(fps=None, obs_offsets=(0,), future_offsets=(2, 4), action_horizon=4, needs_language=True)
 

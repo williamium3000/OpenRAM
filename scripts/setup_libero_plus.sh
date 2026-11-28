@@ -13,11 +13,11 @@
 # first, which that gobject cannot use). GitHub may only be reachable via codeload.
 #   scripts/run.sh <host> setup_libero_plus bash scripts/setup_libero_plus.sh
 set -euxo pipefail
-AK=$HOME/actionkit
-LP=$AK/third_party/LIBERO-plus
+OPENRAM=$HOME/openram
+LP=$OPENRAM/third_party/LIBERO-plus
 B=$LP/libero/libero
 source "$HOME/miniconda3/etc/profile.d/conda.sh"
-export CONDA_PKGS_DIRS=$AK/cache/conda_pkgs PIP_CACHE_DIR=$AK/cache/pip XDG_CACHE_HOME=$AK/cache
+export CONDA_PKGS_DIRS=$OPENRAM/cache/conda_pkgs PIP_CACHE_DIR=$OPENRAM/cache/pip XDG_CACHE_HOME=$OPENRAM/cache
 
 if [ ! -d "$LP" ]; then
   mkdir -p "$LP.tmp"
@@ -47,8 +47,8 @@ sed -i 's/cv2.imdecode(np.fromstring(x.make_blob(), np.uint8)/cv2.imdecode(np.fr
 grep -q 'cv2.imdecode(np.frombuffer(x.make_blob(), np.uint8)' "$B/envs/env_wrapper.py"
 sed -i 's/dtype=np.float_)/dtype=np.float64)/' "$B/envs/env_wrapper.py"
 [ "$(grep -c 'np\.float_\b' "$B/envs/env_wrapper.py")" = 0 ]
-mkdir -p "$AK/cache/libero_plus"  # LIBERO's default paths for this checkout (it prompts if the file is missing)
-cat > "$AK/cache/libero_plus/config.yaml" <<EOF
+mkdir -p "$OPENRAM/cache/libero_plus"  # LIBERO's default paths for this checkout (it prompts if the file is missing)
+cat > "$OPENRAM/cache/libero_plus/config.yaml" <<EOF
 benchmark_root: $B
 bddl_files: $B/bddl_files
 init_states: $B/init_files
@@ -56,20 +56,20 @@ datasets: $B/../datasets
 assets: $B/assets
 EOF
 
-[ -d "$AK/envs/imagemagick" ] || conda create -y -p "$AK/envs/imagemagick" -c conda-forge imagemagick=7.1.2
+[ -d "$OPENRAM/envs/imagemagick" ] || conda create -y -p "$OPENRAM/envs/imagemagick" -c conda-forge imagemagick=7.1.2
 for base in libero imagewam_eval; do
-  E=$AK/envs/${base}_plus
-  [ -d "$E" ] || conda create -y -p "$E" --clone "$AK/envs/$base"
+  E=$OPENRAM/envs/${base}_plus
+  [ -d "$E" ] || conda create -y -p "$E" --clone "$OPENRAM/envs/$base"
   "$E/bin/pip" uninstall -y libero
   "$E/bin/pip" install wand==0.7.2 scikit-image==0.25.2
   "$E/bin/pip" install --no-deps -e "$LP" --config-settings editable_mode=compat
   # only additions: the base's packages but LIBERO are all still there, at the same versions
-  [ "$(comm -23 <("$AK/envs/$base/bin/pip" freeze | sort) <("$E/bin/pip" freeze | sort))" = \
-    "$("$AK/envs/$base/bin/pip" freeze | grep LIBERO.git)" ]
-  IM=$AK/envs/imagemagick
+  [ "$(comm -23 <("$OPENRAM/envs/$base/bin/pip" freeze | sort) <("$E/bin/pip" freeze | sort))" = \
+    "$("$OPENRAM/envs/$base/bin/pip" freeze | grep LIBERO.git)" ]
+  IM=$OPENRAM/envs/imagemagick
   sed -e "s#envs/$base/#envs/${base}_plus/#g" -e "s#cache/libero #cache/libero_plus MAGICK_HOME=$IM #" \
     -e "2i export LD_PRELOAD=$IM/lib/libglib-2.0.so.0:$IM/lib/libgobject-2.0.so.0" \
-    "$AK/envs/$base/bin/sim-python" > "$E/bin/sim-python"
+    "$OPENRAM/envs/$base/bin/sim-python" > "$E/bin/sim-python"
   chmod +x "$E/bin/sim-python"
   "$E/bin/sim-python" -c "import cv2, PIL.Image
 from libero.libero import benchmark, get_libero_path
