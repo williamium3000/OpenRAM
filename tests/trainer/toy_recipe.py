@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import cast
 
 import torch
 
@@ -28,10 +29,19 @@ class Fp32DenoiserPolicy(ToyPolicy):
         return self.denoiser[1:](h.bfloat16()).reshape_as(x_t)
 
 
-def recipe(output_dir: str, num_samples: int = 10, fp32_layer: bool = False, **overrides):
+class TiedPolicy(ToyPolicy):
+    """One parameter under two names (as a language model's tied input embedding and output head)."""
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.head = torch.nn.Linear(config.hidden, config.hidden, bias=False)
+        self.head.weight = cast(torch.nn.Linear, self.denoiser[2]).weight
+
+
+def recipe(output_dir: str, num_samples: int = 10, fp32_layer: bool = False, tied: bool = False, **overrides):
     config = ToyConfig()
     torch.manual_seed(0)  # same frozen weights in every run (they are not checkpointed)
-    policy = (Fp32DenoiserPolicy if fp32_layer else ToyPolicy)(config)
+    policy = (Fp32DenoiserPolicy if fp32_layer else TiedPolicy if tied else ToyPolicy)(config)
     args = TrainingArguments(
         output_dir=output_dir,
         batch_size=4,

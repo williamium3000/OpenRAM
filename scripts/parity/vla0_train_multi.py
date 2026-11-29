@@ -1,8 +1,10 @@
 """VLA-0 multi-GPU training parity: the reference's setup (`rv_train/train.py`: `QwenActor` on the base Qwen2.5-VL-3B,
-DDP with `find_unused_parameters=True`, bf16 gradient all-reduce, AdamW lr 5e-6 x world / wd 1e-10 on the bf16 weights,
-autocast bf16) vs our trainer's `shard` (FSDP2 with `master_weights=False`: AdamW on the bf16 shards, gradients
-reduce-scattered in bf16; DecoderLayer / VisionBlock units), `STEPS` steps on `world` ranks, deterministic algorithms
-on both sides (as `vla0_train.py`).
+DDP with `find_unused_parameters=True`, bf16 gradient all-reduce, AdamW lr 5e-6 x world (or the given lr) / wd 1e-10 on
+the bf16 weights, autocast bf16) vs our trainer's `shard` (FSDP2 with `master_weights=False`: AdamW on the bf16 shards,
+gradients reduce-scattered in bf16; DecoderLayer / VisionBlock units), `STEPS` steps on `world` ranks, deterministic
+algorithms on both sides (as `vla0_train.py`). A rank's batch runs as passes of at most `PASS` samples, losses divided
+by the number of passes, gradients accumulated locally and reduced once (our trainer's `micro_batches`; the reference:
+DDP's `no_sync` on all passes but the last).
 
 Data: each rank its own batch per step (frames of `physical-intelligence/libero` through the reference's own loader,
 LeRobot 0.1.0 + RoboVerse with its augmentation, seeded per frame; the masks from Python `random` seeded per rank),
@@ -22,6 +24,7 @@ GATE_PASS or GATE_FAIL.
 (scripts/parity/vla0_train_multi.sh runs both and the comparison.)
 """
 
+import contextlib
 import hashlib
 import os
 import random
@@ -33,7 +36,7 @@ import torch.distributed as dist
 
 BASE = os.path.expanduser("~/openram/models/Qwen/Qwen2.5-VL-3B-Instruct")
 CKPT = os.path.expanduser("~/openram/models/ankgoyal/vla0-libero")
-STEPS, BATCH, N_FRAMES = 10, 4, 273465
+STEPS, N_FRAMES, PASS = 10, 273465, 8  # passes of at most PASS samples (the reference's 8 per GPU)
 KEYS = ("input_ids", "attention_mask", "pixel_values", "image_grid_thw")
 
 
@@ -43,6 +46,22 @@ def sha(t: torch.Tensor) -> str:
 
 def frame(rank: int, step: int, j: int) -> int:
     return (rank * 99991 + step * 1009 + j * 7919) % N_FRAMES
+
+
+def hparams(world: int) -> tuple[int, float]:
+    """Per-rank batch and lr: 4 and the reference's 5e-6 x world by default, or `<global batch> <lr>` after OUT (the
+    checkpoint's recipe: 64 4e-5, i.e. 8 GPUs x 8) on any number of ranks dividing that batch."""
+    if len(sys.argv) > 3:
+        global_batch, lr = int(sys.argv[3]), float(sys.argv[4])
+        assert global_batch % world == 0, (global_batch, world)
+        return global_batch // world, lr
+    return 4, 5e-6 * world
+
+
+def chunks(batch_size: int) -> int:
+    """Passes per step (gradients accumulated locally, reduced once: our trainer's `micro_batches`)."""
+    assert batch_size <= PASS or batch_size % PASS == 0, batch_size
+    return max(batch_size // PASS, 1)
 
 
 def setup() -> tuple[int, int, torch.device]:
@@ -69,7 +88,8 @@ def ref(out: str) -> None:
     model.to(device)
     actor = model
     model = DDP(model, device_ids=[device], find_unused_parameters=True)  # train.py: no gradient checkpointing
-    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-6 * world, weight_decay=cfg.TRAIN.l2)
+    batch_size, lr = hparams(world)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=cfg.TRAIN.l2)
     data = roboverse.get_unified_dataset(**dict(cfg.DATALOADER.ROBOVERSE))
     rec: dict = {}
     actor.model.register_forward_pre_hook(
@@ -79,10 +99,12 @@ def ref(out: str) -> None:
     names = {p: n.removeprefix("model.") for n, p in actor.named_parameters()}
     random.seed(rank)
     model.train()
+    micro = chunks(batch_size)
+    size = batch_size // micro
     steps = []
     for step in range(STEPS):
         items = []
-        for j in range(BATCH):
+        for j in range(batch_size):
             torch.manual_seed(frame(rank, step, j))  # the crop / jitter draws of this frame
             items.append(data[frame(rank, step, j)])
         batch = {
@@ -90,25 +112,35 @@ def ref(out: str) -> None:
             "instr": [x["instr"] for x in items],
             "out_ori_act": torch.stack([torch.as_tensor(x["out_ori_act"]) for x in items]).float().to(device),
         }
-        if step == 0:  # local gradients: a no_sync pass that leaves every RNG as it found it
+
+        def passes(batch: dict, sync: bool) -> tuple[list[dict], torch.Tensor]:
+            """Forward + backward of every pass (loss / micro, as our trainer), DDP's all-reduce on the last one only
+            if `sync`; each pass's recorded inputs and loss."""
+            recs, losses = [], []
+            for m in range(micro):
+                part = {k: v[m * size : (m + 1) * size] for k, v in batch.items()}
+                with contextlib.nullcontext() if sync and m == micro - 1 else model.no_sync():
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):  # train.py: cfg.EXP.AMP
+                        loss = model(**part, get_loss=True)["loss"]
+                    (loss / micro).backward()
+                recs.append({"inputs": rec["inputs"], "labels": rec["labels"]})
+                losses.append(loss.detach().cpu())
+            return recs, torch.stack(losses)
+
+        if step == 0:  # local gradients: no_sync passes that leave every RNG as they found it
             states = random.getstate(), torch.get_rng_state(), torch.cuda.get_rng_state(device)
             optimizer.zero_grad()
-            with model.no_sync(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                local_loss = model(**batch, get_loss=True)["loss"]
-            with model.no_sync():
-                local_loss.backward()
+            _, local_loss = passes(batch, sync=False)
             local = {names[p]: p.grad.detach().cpu() for p in actor.parameters() if p.grad is not None}
-            torch.save({"loss": local_loss.detach().cpu(), "grads": local}, f"{out}/ref_local0_rank{rank}.pt")
+            torch.save({"loss": local_loss, "grads": local}, f"{out}/ref_local0_rank{rank}.pt")
             random.setstate(states[0])
             torch.set_rng_state(states[1])
             torch.cuda.set_rng_state(states[2], device)
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):  # train.py: cfg.EXP.AMP
-            loss = model(**batch, get_loss=True)["loss"]
-        if step == 0:
-            assert torch.equal(loss.detach().cpu(), local_loss.detach().cpu()), "the no_sync pass saw other inputs"
         optimizer.zero_grad()
-        loss.backward()
-        s = {"inputs": rec["inputs"], "labels": rec["labels"], "loss": loss.detach().cpu()}
+        recs, loss = passes(batch, sync=True)
+        if step == 0:
+            assert torch.equal(loss, local_loss), "the no_sync passes saw other inputs"
+        s = {"passes": recs, "loss": loss}
         if rank == 0 and step == 0:
             torch.save({names[p]: p.grad.detach().cpu() for p in actor.parameters()}, f"{out}/ref_grads0.pt")
         optimizer.step()
@@ -144,6 +176,9 @@ def bound_check(out: str, world: int, ours: dict, ref: dict) -> tuple[int, float
 
 
 def ours(out: str) -> None:
+    from typing import cast
+
+    from torch.distributed.fsdp import FSDPModule
     from torch.distributed.tensor import DTensor
 
     from openram.models.vla0.convert_vla0_checkpoint import load_policy
@@ -153,7 +188,8 @@ def ours(out: str) -> None:
     policy = load_policy(BASE)
     params = shard(policy, torch.bfloat16, device, reduce_dtype=torch.bfloat16, cast_forward_inputs=False,
                    master_weights=False)  # fmt: skip
-    optimizer = torch.optim.AdamW(params, lr=5e-6 * world, weight_decay=1e-10)
+    _, lr = hparams(world)  # the batch comes from the reference's recorded passes
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-10)
     names = {p: n for n, p in policy.named_parameters()}
     ref_steps = torch.load(f"{out}/ref_rank{rank}.pt", weights_only=False)
 
@@ -164,15 +200,23 @@ def ours(out: str) -> None:
     report = []
     losses_equal = True
     for step, r in enumerate(ref_steps):
-        inputs = {k: r["inputs"][k].to(device) for k in KEYS}
-        labels = torch.cat([torch.full_like(r["labels"].view(BATCH, -1)[:, :1], -100), r["labels"].view(BATCH, -1)], 1)
-        loss = policy(**inputs, labels=labels.to(device)).loss  # no autocast, as our trainer
         optimizer.zero_grad()
-        loss.backward()
-        line = f"step {step} rank {rank}: loss ref {r['loss'].item()!r} ours {loss.item()!r} " + (
-            "identical" if torch.equal(r["loss"], loss.detach().cpu()) else "DIFFERENT")  # fmt: skip
+        losses = []
+        for m, rp in enumerate(r["passes"]):  # as our trainer's micro-batches: one reduce-scatter per step
+            last = m == len(r["passes"]) - 1
+            cast(FSDPModule, policy).set_requires_gradient_sync(last)
+            cast(FSDPModule, policy).set_reshard_after_backward(last, recurse=False)
+            inputs = {k: rp["inputs"][k].to(device) for k in KEYS}
+            n = rp["inputs"]["input_ids"].shape[0]
+            labels = torch.cat([torch.full_like(rp["labels"].view(n, -1)[:, :1], -100), rp["labels"].view(n, -1)], 1)
+            pass_loss = policy(**inputs, labels=labels.to(device)).loss  # no autocast, as our trainer
+            (pass_loss / len(r["passes"])).backward()
+            losses.append(pass_loss.detach().cpu())
+        loss = torch.stack(losses)
+        line = f"step {step} rank {rank}: losses ref {r['loss'].tolist()} ours {loss.tolist()} " + (
+            "identical" if torch.equal(r["loss"], loss) else "DIFFERENT")  # fmt: skip
         if step == 0:
-            losses_equal = torch.equal(r["loss"], loss.detach().cpu())
+            losses_equal = torch.equal(r["loss"], loss)
         grads = {names[p]: full(p.grad).cpu() for p in params} if step == 0 else None  # collective: every rank
         optimizer.step()
         weights = {names[p]: sha(full(p)) for p in params}

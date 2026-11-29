@@ -95,10 +95,17 @@ def load_checkpoint(
 
 def export_policy(path: Path, policy: PreTrainedPolicy, processor: PolicyProcessor, dtype: torch.dtype) -> None:
     """Write `policy` (trainable weights, sharded or replicated, cast to the compute `dtype`) and `processor` for
-    `from_pretrained`."""
-    trainable = {n for n, p in policy.named_parameters() if p.requires_grad}
+    `from_pretrained`. A tied weight (one parameter under several names) is written once, under the name safetensors'
+    `save_model` keeps (the first in sorted order), as `save_pretrained` writes it."""
+    trainable = {n for n, p in policy.named_parameters(remove_duplicate=False) if p.requires_grad}
+    names: dict[int, list[str]] = {}
+    for name, value in policy.state_dict(keep_vars=True).items():
+        names.setdefault(id(value), []).append(name)
+    kept = {min(group) for group in names.values()}
     weights = {}
     for name, value in policy.state_dict().items():
+        if name not in kept:
+            continue
         if isinstance(value, DTensor):
             value = value.full_tensor()  # collective: every rank runs it
         if name in trainable:

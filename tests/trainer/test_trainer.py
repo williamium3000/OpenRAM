@@ -236,6 +236,15 @@ def test_no_master_weights_trains_the_bf16_weights(tmp_path):
         assert {final[k].dtype for k in trainable} == {torch.float32 if masters else torch.bfloat16}
 
 
+def test_tied_weights_export_loads(tmp_path):
+    """A tied weight is exported once, as `save_pretrained` writes it, and loads back tied."""
+    args, policy, processor, data = toy_recipe.recipe(str(tmp_path), tied=True, max_steps=1)
+    train(args, policy, processor, data)
+    exported = toy_recipe.TiedPolicy.from_pretrained(tmp_path / "policy" / "step_000001")
+    assert exported.head.weight is exported.denoiser[2].weight
+    torch.testing.assert_close(exported.denoiser[2].weight, _full_state(policy)["denoiser.2.weight"], rtol=0, atol=0)
+
+
 def test_float32_kept_modules_are_computed_in_float32(tmp_path):
     args, policy, processor, data = toy_recipe.recipe(
         str(tmp_path / "run"), fp32_layer=True, max_steps=2, param_dtype="bfloat16"

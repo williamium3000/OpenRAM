@@ -405,6 +405,12 @@ ensembling, binarized gripper) as parameters of `scripts/eval_libero.py` (`--mod
    gradients (an extra `no_sync` backward first, RNG states restored, its loss asserted equal to the real pass), and
    every element x of our reduced gradients must satisfy |x − m| ≤ (2^-8 + 2^-20) · Σ_r |g_r| around the exact mean
    m (float64) of the local ones; GATE_PASS / GATE_FAIL. Checked on simulated bf16 reductions (two summation orders:
-   42% of values differ, max 0.53 × the bound; a perturbed element and a missing tensor are caught). Run 2 queued
-   (session `vla0_train_multi4_r2`).
+   42% of values differ, max 0.53 × the bound; a perturbed element and a missing tensor are caught).
+   **4 ranks with the checkpoint's recipe (2026-11-28, `runs/vla0_train_multi4_recipe2`, `vla0_train_multi.sh 4 <out>
+   64 4e-5`): GATE_PASS.** Global batch 64 = 16 per rank as 2 passes of 8 (the reference at 16 per pass runs out of
+   memory: no gradient checkpointing), losses / 2, gradients accumulated locally and reduced once (ours: the trainer's
+   `micro_batches`; the reference: DDP `no_sync` on the first pass), lr 4e-5. Step 1: both passes' losses bit-equal on
+   all 4 ranks; reduced gradients 0 / 824 tensors identical, 24.60% of the values differ, relative L2 median 2.79e-3,
+   max 8.59e-3; every element within the bound (ours max 0.730 × the bound, the reference's DDP 0.741); weights after
+   step 1 260 / 824 identical, then drifting (losses apart from step 2, as run 1).
    Still pending: the full 4-suite eval (eager, MSAA on; ~300 A100-hours) needs several GPUs.
