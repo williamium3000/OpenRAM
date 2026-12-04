@@ -1,6 +1,6 @@
 """StarVLA closed-loop LIBERO parity (docs/models/starvla.md): StarVLA's own LIBERO eval (its client
 examples/LIBERO/eval_files/eval_libero.py @ f18fbc2, unchanged, in envs/starvla_libero) against its own server
-(deployment/model_server, `--use_bf16`) whose policy is wrapped to record every call, vs ours
+(deployment/model_server @ f18fbc2, `--use_bf16`; the framework @ STARVLA_REF, default f18fbc2) whose policy is wrapped to record every call, vs ours
 (scripts/eval_libero.py's StarVLA loader and `openram.eval.libero.evaluate` with the same protocol, one env worker so
 that calls come in the reference's order). Both sides render with EGL without MSAA (scripts/parity/no_msaa).
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -25,9 +26,30 @@ import numpy as np
 import torch
 
 OPENRAM = Path(os.path.expanduser("~/openram"))
-REF = OPENRAM / "third_party/starVLA/f18fbc2"
-RUN = OPENRAM / "models/StarVLA/Qwen3-VL-OFT-LIBERO-4in1"
-BASE = OPENRAM / "models/Qwen/Qwen3-VL-4B-Instruct"
+# the released run, the starVLA commit before its upload, its base VLM (docs/models/starvla.md)
+REF = OPENRAM / "third_party/starVLA" / os.environ.get("STARVLA_REF", "f18fbc2")
+RUN = OPENRAM / "models/StarVLA" / os.environ.get("STARVLA_RUN", "Qwen3-VL-OFT-LIBERO-4in1")
+BASE = OPENRAM / "models/Qwen" / os.environ.get("STARVLA_BASE", "Qwen3-VL-4B-Instruct")
+CLIENT = (
+    OPENRAM / "third_party/starVLA/f18fbc2"
+)  # every run's LIBERO client / server tooling (min / max un-normalization)
+
+
+def purge(*packages: str) -> None:
+    """Forget the imported modules of these top-level packages (the starVLA checkouts share package names)."""
+    for name in [n for n in sys.modules if n.split(".")[0] in packages]:
+        del sys.modules[name]
+
+
+def reference_predict(vla: Any, images: list, lang: str) -> dict:
+    """REF's `predict_action` for one observation, in either signature: f18fbc2 `examples=[{"image", "lang"}]`;
+    2318d9d `batch_images` / `instructions`, given the PIL images f18fbc2's `to_pil_preserve` makes of the arrays."""
+    from PIL import Image
+
+    if "examples" in inspect.signature(vla.predict_action).parameters:
+        return vla.predict_action(examples=[{"image": images, "lang": lang}])
+    pil = [im if isinstance(im, Image.Image) else Image.fromarray(np.asarray(im)) for im in images]
+    return vla.predict_action(batch_images=[pil], instructions=[lang])
 
 
 def sha1(a: np.ndarray) -> str:
@@ -35,22 +57,29 @@ def sha1(a: np.ndarray) -> str:
 
 
 def serve(args: argparse.Namespace) -> None:
+    sys.path.insert(0, str(CLIENT))
+    from deployment.model_server.tools.websocket_policy_server import WebsocketPolicyServer
+
+    sys.path.remove(str(CLIENT))
+    purge("starVLA", "examples", "deployment")
     os.chdir(REF)
     sys.path.insert(0, str(REF))
-    from deployment.model_server.tools.websocket_policy_server import WebsocketPolicyServer
     from starVLA.model.framework.base_framework import baseframework
 
     out = Path(args.dir) / "ref_calls"
     out.mkdir(parents=True, exist_ok=True)
     ckpt = next((RUN / "checkpoints").glob("steps_*_pytorch_model.pt"))
     vla = baseframework.from_pretrained(str(ckpt)).to(torch.bfloat16).to("cuda").eval()  # server_policy.py --use_bf16
+    # the flow heads draw noise from the global CUDA RNG, which the reference never seeds (a random seed per process):
+    # seeded as ours (`device_noise`: the eval seed) for parity
+    torch.cuda.manual_seed(args.seed)
 
     class Recorder:
         n = 0
 
         def predict_action(self, **msg: Any) -> dict:
-            result = vla.predict_action(**msg)
             ex = msg["examples"][0]
+            result = reference_predict(vla, ex["image"], ex["lang"])
             torch.save({"sha1": [sha1(np.asarray(im)) for im in ex["image"]], "lang": ex["lang"],
                         "normalized": result["normalized_actions"]}, out / f"{Recorder.n:06d}.pt")  # fmt: skip
             Recorder.n += 1
@@ -73,7 +102,9 @@ class Recording:
         return self.inner(samples, mode)
 
     def postprocess_actions(self, actions: torch.Tensor, samples: list[dict[str, Any]]) -> torch.Tensor:
-        self.calls[-1]["normalized"] = actions.cpu().numpy()
+        # QwenFast: the generated ids, decoded (the reference server records the decoded chunk)
+        fast = self.inner.config.head == "fast"
+        self.calls[-1]["normalized"] = self.inner.decode_fast(actions) if fast else actions.cpu().numpy()
         return self.inner.postprocess_actions(actions, samples)
 
 
@@ -83,14 +114,14 @@ def ours(args: argparse.Namespace) -> None:
 
     from openram.eval import libero
 
-    policy, processor, _ = load_starvla(str(RUN), str(BASE))
+    policy, processor, _ = load_starvla(str(RUN), str(BASE), str(OPENRAM / "models/physical-intelligence/fast"))
     rec = Recording(processor)
     tasks = [(s, i) for s in args.suites for i in range(libero.SUITES[s][0])]
     run_dir = Path(args.out).with_suffix("")
     libero.evaluate(policy, rec, tasks=tasks, num_trials=args.num_trials, seed=libero.OPENPI_SEED, replan_steps=8,
                     image_size=(256, 256), num_workers=1, python=str(OPENRAM / "envs/starvla_libero/bin/sim-python"),
                     run_dir=run_dir, params={}, num_steps_wait=libero.OPENPI_STEPS_WAIT,
-                    max_steps=libero.OPENPI_MAX_STEPS)  # fmt: skip
+                    max_steps=libero.OPENPI_MAX_STEPS, device_noise=True)  # fmt: skip
     episodes = [json.loads(x) for x in (run_dir / "metrics.jsonl").read_text().splitlines()]
     torch.save({"calls": rec.calls, "episodes": episodes}, args.out)
 
@@ -127,6 +158,7 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["serve", "ours", "compare"])
     ap.add_argument("dir", nargs="?")
     ap.add_argument("--port", type=int, default=5694)
+    ap.add_argument("--seed", type=int, default=7)  # = openram.eval.libero.OPENPI_SEED
     ap.add_argument("--out")
     ap.add_argument("--suites", nargs="+", default=["libero_spatial", "libero_object", "libero_goal", "libero_10"])
     ap.add_argument("--num-trials", type=int, default=2)

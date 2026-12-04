@@ -180,3 +180,29 @@ def test_subclass_without_dataclass_decorator_is_rejected():
 
     with pytest.raises(TypeError, match="dataclass"):
         _Undecorated(action_dim=3)
+
+
+@dataclasses.dataclass(kw_only=True, frozen=True)
+class _ViTConfig:
+    width: int = 32
+    patch: int = 16
+
+
+@dataclasses.dataclass(kw_only=True, frozen=True)
+class _ChoiceConfig(PolicyConfig):
+    model_type: ClassVar[str] = "choice_cfg"
+    backbone: _EncoderConfig | _ViTConfig = dataclasses.field(default_factory=_EncoderConfig)
+
+
+def test_union_of_dataclasses_loads_the_one_that_matches():
+    for backbone in (_EncoderConfig(width=8), _ViTConfig(patch=14)):
+        cfg = _ChoiceConfig(backbone=backbone)
+        restored = _ChoiceConfig.from_dict(json.loads(json.dumps(cfg.to_dict())))
+        assert restored == cfg and type(restored.backbone) is type(backbone)
+
+
+def test_union_of_dataclasses_rejects_no_or_several_matches():
+    with pytest.raises(ValueError, match="matches 0"):
+        _ChoiceConfig.from_dict({"model_type": "choice_cfg", "backbone": {"width": 8, "depth": 2}})
+    with pytest.raises(ValueError, match="matches 2"):  # both accept {"width": ...}: ambiguous
+        _ChoiceConfig.from_dict({"model_type": "choice_cfg", "backbone": {"width": 8}})

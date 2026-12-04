@@ -93,9 +93,15 @@ def load_checkpoint(
     return json.loads((path / "trainer_state.json").read_text())
 
 
-def export_policy(path: Path, policy: PreTrainedPolicy, processor: PolicyProcessor, dtype: torch.dtype) -> None:
-    """Write `policy` (trainable weights, sharded or replicated, cast to the compute `dtype`) and `processor` for
-    `from_pretrained`. A tied weight (one parameter under several names) is written once, under the name safetensors'
+def export_policy(
+    path: Path,
+    policy: PreTrainedPolicy,
+    processor: PolicyProcessor,
+    dtype: torch.dtype | None,
+    float32: frozenset[str] = frozenset(),
+) -> None:
+    """Write `policy` (trainable weights, sharded or replicated, cast to the compute `dtype` if given; those named in
+    `float32`, the ones the policy computes in float32, stay float32) and `processor` for `from_pretrained`. A tied weight (one parameter under several names) is written once, under the name safetensors'
     `save_model` keeps (the first in sorted order), as `save_pretrained` writes it."""
     trainable = {n for n, p in policy.named_parameters(remove_duplicate=False) if p.requires_grad}
     names: dict[int, list[str]] = {}
@@ -108,7 +114,7 @@ def export_policy(path: Path, policy: PreTrainedPolicy, processor: PolicyProcess
             continue
         if isinstance(value, DTensor):
             value = value.full_tensor()  # collective: every rank runs it
-        if name in trainable:
+        if name in trainable and dtype is not None and name not in float32:
             value = value.to(dtype)
         if dist.get_rank() == 0:
             weights[name] = value.detach().to("cpu", copy=True).contiguous()

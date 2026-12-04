@@ -24,7 +24,8 @@ import torch
 import torch.distributed as dist
 
 sys.path.insert(0, str(Path(__file__).parent))
-from starvla_train import DATA, LAYERS, REF, RUN, TOTAL, WARMUP  # pyright: ignore[reportMissingImports]
+from starvla_data import four_suites  # pyright: ignore[reportMissingImports]
+from starvla_train import DATA, LAYERS, REF, RUN, TOTAL, WARMUP, run_config, run_optim  # pyright: ignore[reportMissingImports]
 
 BATCH = 4
 TOL = 2.0**-8 + 2.0**-20
@@ -33,6 +34,7 @@ TOL = 2.0**-8 + 2.0**-20
 def ref(cut: str, out: str) -> None:
     os.chdir(REF)
     sys.path.insert(0, str(REF))
+    four_suites()
     os.environ["WANDB_MODE"] = "disabled"
     from omegaconf import OmegaConf
 
@@ -106,9 +108,8 @@ def ref(cut: str, out: str) -> None:
 
 
 def ours(cut: str, out: str) -> None:
-    import dataclasses
 
-    from openram.models.starvla import StarVLAConfig, StarVLAProcessor
+    from openram.models.starvla import StarVLAProcessor
     from openram.models.starvla.convert_starvla_checkpoint import init_policy, rename
     from openram.trainer import TrainingArguments, train
 
@@ -117,14 +118,14 @@ def ours(cut: str, out: str) -> None:
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     raws = [torch.load(Path(out) / f"raw_rank{q}.pt", weights_only=False) for q in range(world)]
     r = torch.load(Path(out) / f"ref_rank{rank}.pt", weights_only=False)
-    base = StarVLAConfig()
-    config = dataclasses.replace(
-        base,
-        backbone=dataclasses.replace(base.backbone, text=dataclasses.replace(base.backbone.text, num_layers=LAYERS)),
-    )
+    config = run_config(LAYERS)
     policy = init_policy(cut, config)
     policy.head.load_state_dict(
-        {rename("action_model." + k).removeprefix("head."): v for k, v in raws[0]["init_head"].items()}
+        {
+            n.removeprefix("head."): v
+            for k, v in raws[0]["init_head"].items()
+            if (n := rename("action_model." + k, config.head))
+        }
     )
     processor = StarVLAProcessor(config, tokenizer_file=Path(cut) / "tokenizer.json")
     dataset = []  # shuffle=False: rank q's first batch is items q * BATCH ..
@@ -136,14 +137,13 @@ def ours(cut: str, out: str) -> None:
                         "action.is_pad": torch.zeros(len(x["action"]), dtype=torch.bool)})  # fmt: skip
     args = TrainingArguments(
         output_dir=str(Path(out) / "ours"), batch_size=BATCH, num_epochs=1, total_steps=TOTAL, max_steps=1,
-        lr=2.5e-5, lr_groups={"head": 1e-4, "backbone": 1e-5}, betas=(0.9, 0.95), weight_decay=1e-8,
-        hf_warmup=True, warmup_ratio=WARMUP / TOTAL, min_lr_ratio=1e-6 / 2.5e-5, max_grad_norm=1.0,
-        deepspeed_clipping=True, cast_forward_inputs=False, shuffle=False, seed=42, log_every=1,
+        hf_warmup=True, warmup_ratio=WARMUP / TOTAL, deepspeed_clipping=True, cast_forward_inputs=False,
+        shuffle=False, seed=42, log_every=1, **run_optim(),
     )  # fmt: skip
     import openram.trainer.trainer as trainer_module
 
     rec: dict = {}
-    to_ref = {rename(k): k for k in r["mean"]}
+    to_ref = {n: k for k in r["mean"] if (n := rename(k, config.head))}
     clip = trainer_module.clip_grad_norm_deepspeed
 
     def checking_clip(groups, max_norm):  # the reduced gradients before clipping

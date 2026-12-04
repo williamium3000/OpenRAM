@@ -98,16 +98,28 @@ class LiberoEnv:
         max_steps: int,
         num_steps_wait: int,
         raw_actions: bool = False,
+        lerobot: bool = False,
     ):
         self.sim, self.task, self.init_states = make_sim(suite, task_id, seed)
         self.image_size, self.max_steps, self.num_steps_wait = image_size, max_steps, num_steps_wait
-        self.raw_actions = raw_actions
+        self.raw_actions, self.lerobot, self.seed = raw_actions, lerobot, seed
         self.t = 0
+        # LeRobot's `_make_envs_task` resets once on construction; without it, scenes with articulated fixtures
+        # (drawers, stove, microwave: libero_spatial 4, libero_10 3 / 8 / 9) start from other fixture and object poses
+        if lerobot:
+            self.sim.reset()
 
     def reset(self, trial: int) -> dict[str, Any]:
-        """Start episode `trial` from its init state, then let objects settle with `num_steps_wait` no-ops."""
-        self.sim.reset()
-        obs = self.sim.set_init_state(self.init_states[trial])
+        """Start episode `trial` from its init state, then let objects settle with `num_steps_wait` no-ops. With
+        `lerobot`, LeRobot v0.4.0's `LiberoEnv.reset` (batch size 1) instead: the env seeded with seed + trial, init
+        state 0 set *before* `reset`, which then samples new fixture placements: the init states go unused."""
+        if self.lerobot:
+            self.sim.seed(self.seed + trial)
+            self.sim.set_init_state(self.init_states[0])
+            obs = self.sim.reset()
+        else:
+            self.sim.reset()
+            obs = self.sim.set_init_state(self.init_states[trial])
         for _ in range(self.num_steps_wait):
             obs, _, _, _ = self.sim.step(DUMMY_ACTION)
         self.t = 0
@@ -117,10 +129,12 @@ class LiberoEnv:
         """Execute canonical `actions` [n, 7] until success or `max_steps` policy steps -> obs, success, policy steps
         so far in the episode (the episode is over on success or at `max_steps`). With `raw_actions`, `actions` are
         LIBERO env actions as lists of floats, sent unchanged (openpi's eval: its policy's float64 actions, gripper
-        continuous, -1 open / +1 close)."""
+        continuous, -1 open / +1 close); with `lerobot` as float32 arrays (its policies' dtype), done also on
+        `check_success()`."""
         done = False
         for a in actions if self.raw_actions else (a.tolist() for a in env_action(actions)):
-            obs, _, done, _ = self.sim.step(a)
+            obs, _, done, _ = self.sim.step(np.asarray(a, dtype=np.float32) if self.lerobot else a)
+            done = done or (self.lerobot and self.sim.check_success())
             self.t += 1
             if done or self.t >= self.max_steps:
                 break

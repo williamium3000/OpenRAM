@@ -9,7 +9,7 @@ set -euo pipefail
 EXP=${1:-starvla_libero}
 OUT=${RUNS:-runs}/$EXP
 export PYTHONPATH=.
-torchrun --nproc-per-node "${NGPU:-8}" -m openram.trainer recipes/starvla_libero.py output_dir="$OUT" "${@:2}"
+torchrun --standalone --nproc-per-node "${NGPU:-8}" -m openram.trainer recipes/starvla_libero.py output_dir="$OUT" "${@:2}"
 LAST=$(ls -d "$OUT"/policy/step_* | tail -1)
 for POLICY in $(ls -d "$OUT/policy/step_050000" 2>/dev/null | grep -vx "$LAST") "$LAST"; do
   python scripts/eval_libero.py --model starvla --preset openpi --ckpt "$POLICY" \

@@ -559,6 +559,13 @@ class Qwen3VLModel(nn.Module):
         self.visual = VisionModel(config.vision, config.attn_implementation)
         self.language_model = TextModel(config.text, config.attn_implementation)
 
+    def reset_rotary(self) -> None:
+        """RoPE `inv_freq` buffers computed on the CPU in float32, as `from_pretrained` leaves them (after a build on
+        the meta device)."""
+        v = self.config.vision
+        self.visual.rotary_pos_emb = VisionRotaryEmbedding(v.hidden_size // v.num_heads // 2)
+        self.language_model.rotary_emb = TextRotaryEmbedding(self.config.text)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -615,7 +622,5 @@ def load_qwen3_vl(model_dir: str | Path, config: Qwen3VLConfig | None = None) ->
     with torch.device("meta"):
         model = Qwen3VLModel(config)
     model.load_state_dict(sd, strict=True, assign=True)
-    v = config.vision
-    model.visual.rotary_pos_emb = VisionRotaryEmbedding(v.hidden_size // v.num_heads // 2)
-    model.language_model.rotary_emb = TextRotaryEmbedding(config.text)
+    model.reset_rotary()
     return model.eval()

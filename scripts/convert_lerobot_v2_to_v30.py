@@ -7,7 +7,8 @@ nearest to its `timestamp`, the first on a tie). Writes:
 - videos/<key>/chunk-*/file-*.<ext>: the same episodes' frames back to back, encoded as RGB;
 - meta/episodes/chunk-000/file-000.parquet (where each episode lies), meta/tasks.parquet, meta/info.json (v3.0, the
   codec and pixel format in each video feature's `info`), the source's other meta/*.json copied verbatim, and
-  meta/unreadable_frames.json: [video key, episode, frame index] of the rows the reader cannot decode (stored black).
+  meta/unreadable_frames.json: [video key, episode, frame index] of the rows the reader cannot decode (stored black,
+  or as decoded when the reader fails only past the row's own frame: StarVLA 2318d9d's reader stops there).
 Lossless only with an RGB pixel format: libx264 in yuv444p is off by up to 2, yuv420p far more.
   python scripts/convert_lerobot_v2_to_v30.py <v2.x root> <v3.0 root> [--codec ffv1] [--workers 8]
 """
@@ -55,11 +56,12 @@ def pngs(column: pa.ChunkedArray) -> Iterator[np.ndarray]:
             yield np.asarray(Image.open(io.BytesIO(image["bytes"])).convert("RGB"))
 
 
-def video_frames(path: Path, timestamps: np.ndarray) -> list[np.ndarray | None]:
+def video_frames(path: Path, timestamps: np.ndarray) -> tuple[list[np.ndarray | None], list[int]]:
     """Row i = the frame nearest to `timestamps[i]` (the first on a tie), as StarVLA's `torchvision_av` reader
     (torchvision 0.21's PyAV `VideoReader`: pts = float(pts * time_base), `to_rgb().to_ndarray()`). One decoding pass;
     if it fails (one IPEC video has corrupt packets), per row as the reader does: seek to the keyframe at or before the
-    timestamp, decode forward while the distance shrinks; rows that fail there too (the reader raises) are None."""
+    timestamp, decode forward while the distance shrinks. -> the rows, and those where the reader raises: None, or the
+    row's own frame if it decoded before the failure."""
     import av
     from av.error import InvalidDataError
 
@@ -70,11 +72,12 @@ def video_frames(path: Path, timestamps: np.ndarray) -> list[np.ndarray | None]:
         with av.open(str(path)) as container:
             frames = [(pts(f), f.to_ndarray(format="rgb24")) for f in container.decode(video=0)]
         t = np.array([p for p, _ in frames])
-        return [frames[i][1] for i in np.abs(t[:, None] - timestamps[None, :]).argmin(axis=0)]
+        return [frames[i][1] for i in np.abs(t[:, None] - timestamps[None, :]).argmin(axis=0)], []
     except InvalidDataError:
         pass
     out: list[np.ndarray | None] = []
-    for ts in timestamps:  # a fresh reader per row, as in training (one timestamp per call)
+    unreadable = []
+    for i, ts in enumerate(timestamps):  # a fresh reader per row, as in training (one timestamp per call)
         best = None
         try:
             with av.open(str(path)) as container:
@@ -91,16 +94,17 @@ def video_frames(path: Path, timestamps: np.ndarray) -> list[np.ndarray | None]:
                         break
                     best = (d, f.to_ndarray(format="rgb24"))
         except InvalidDataError:
-            best = None
+            unreadable.append(i)
+            best = best if best is not None and best[0] < 1e-4 else None
         out.append(None if best is None else best[1])
-    return out
+    return out, unreadable
 
 
 def convert_file(
     src: Path, dst: Path, info: dict, images: list[str], episodes: list[dict], f: int, codec: str
 ) -> list[tuple[str, int, int]]:
     """`episodes` -> data / video file `f` (chunk f // chunks_size, file f % chunks_size). Returns the source rows
-    whose frame cannot be decoded (video key, episode, frame index; stored black)."""
+    the reader cannot decode (video key, episode, frame index)."""
     size = info["chunks_size"]
     table = pa.concat_tables([
         pq.read_table(src / info["data_path"].format(episode_chunk=e["episode_index"] // size, **e), use_threads=False)
@@ -121,9 +125,9 @@ def convert_file(
             for e in episodes:
                 chunk = e["episode_index"] // size
                 ts = pq.read_table(src / info["data_path"].format(episode_chunk=chunk, **e), columns=["timestamp"])
-                rows = video_frames(src / info["source_video_path"].format(episode_chunk=chunk, video_key=key, **e),
-                                    ts["timestamp"].to_numpy())  # fmt: skip
-                unreadable += [(key, e["episode_index"], i) for i, x in enumerate(rows) if x is None]
+                video = src / info["source_video_path"].format(episode_chunk=chunk, video_key=key, **e)
+                rows, bad = video_frames(video, ts["timestamp"].to_numpy())
+                unreadable += [(key, e["episode_index"], i) for i in bad]
                 decoded += [np.zeros((height, width, 3), np.uint8) if x is None else x for x in rows]
             frames = decoded
         encode(frames, dst / info["video_path"].format(video_key=key, **loc), height, width, info["fps"], codec)

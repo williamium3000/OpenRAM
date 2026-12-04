@@ -47,6 +47,23 @@ OPENPI_MAX_STEPS = {
     "libero_10": 520,
     "libero_90": 400,
 }
+# LeRobot v0.4.0's (lerobot-eval: `EvalPipelineConfig.seed`, envs/libero.py TASK_SUITE_MAX_STEPS; its policy acts every
+# step) and SimVLA's (evaluation/libero/libero_client.py: openpi's env side with its own max steps, replan 5)
+LEROBOT_SEED, LEROBOT_STEPS_WAIT = 1000, 10
+LEROBOT_MAX_STEPS = {
+    "libero_spatial": 280,
+    "libero_object": 280,
+    "libero_goal": 300,
+    "libero_10": 520,
+    "libero_90": 400,
+}
+SIMVLA_MAX_STEPS = {
+    "libero_spatial": 800,
+    "libero_object": 800,
+    "libero_goal": 800,
+    "libero_10": 900,
+    "libero_90": 900,
+}
 PLUS_SAMPLE_RATIO, PLUS_SAMPLE_SEED = 0.2, 42  # ImageWAM scripts/flux2/run_eval_flux2_libero_plus.sh, its default seed
 WORKER_MODULE = "openram.envs.libero"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -159,6 +176,8 @@ def evaluate(
     raw_actions: bool = False,
     episodes_per_env: int | None = None,
     noise_per_episode: bool = False,
+    device_noise: bool = False,
+    lerobot: bool = False,
 ) -> dict[str, Any]:
     """Run `num_trials` episodes (init states 0..num_trials-1) of each (suite, task_id); `params` (checkpoint,
     inference settings) is recorded with the protocol in the config and the result. `categories` (LIBERO-Plus) labels
@@ -169,19 +188,26 @@ def evaluate(
     fresh env (seeded again) every that many episodes, as references that launch one process per chunk of init states
     (VLA-0: 5); default one env per task. A stateful policy's state starts from `init_state` at every episode. Noise: a
     fresh CPU generator seeded with `seed` per call (the WAM references), or with `noise_per_episode` one per episode,
-    seeded with `seed` at its start and advancing over its calls (openpi draws fresh noise per call)."""
+    seeded with `seed` at its start and advancing over its calls (openpi draws fresh noise per call), or with
+    `device_noise` the policy device's default generator, seeded with `seed` here and advancing over all calls
+    (StarVLA's flow heads and QwenFast: their server draws from the unseeded global CUDA RNG, which is seeded alike for
+    parity; call order = the reference's with one worker). `lerobot`: the env side of LeRobot v0.4.0's LIBERO eval
+    (`openram.envs.libero.LiberoEnv`; with raw float32 actions)."""
     max_steps = {s: max_steps[s] if max_steps else SUITES[s][1] for s, _ in tasks}
     config = params | {
         "tasks": [list(t) for t in tasks], "num_trials": num_trials, "seed": seed, "replan_steps": replan_steps,
         "image_size": list(image_size), "num_steps_wait": num_steps_wait, "max_steps": max_steps, "num_workers": num_workers,
-        "noise": f"{'one' if noise_per_episode else 'fresh'} CPU torch.Generator(seed) per "
+        "noise": "the policy device's default generator, seeded with seed" if device_noise else
+                 f"{'one' if noise_per_episode else 'fresh'} CPU torch.Generator(seed) per "
                  f"{'episode' if noise_per_episode else 'policy call'}, one observation per call",
-        "raw_actions": raw_actions, "episodes_per_env": episodes_per_env,
+        "raw_actions": raw_actions, "episodes_per_env": episodes_per_env, "lerobot": lerobot,
     }  # fmt: skip
     run_dir.mkdir(parents=True, exist_ok=True)
     _write_json(run_dir / "config.yaml", config)
     metrics = (run_dir / "metrics.jsonl").open("w")
     device = next(policy.parameters()).device
+    if device_noise and device.type == "cuda":
+        torch.cuda.manual_seed(seed)
     queue, episodes, start = deque(tasks), [], time.time()
 
     def next_task(w: Worker) -> bool:
@@ -195,13 +221,13 @@ def evaluate(
     def make(w: Worker) -> None:
         suite, task_id = w.job
         w.send("make", suite=suite, task_id=task_id, seed=seed, image_size=image_size, max_steps=max_steps[suite],
-               num_steps_wait=num_steps_wait, raw_actions=raw_actions)  # fmt: skip
+               num_steps_wait=num_steps_wait, raw_actions=raw_actions, lerobot=lerobot)  # fmt: skip
 
     def act(w: Worker, obs: dict[str, Any]) -> Any:
         sample = {k: torch.from_numpy(v) if isinstance(v, np.ndarray) else v for k, v in obs.items()}
         sample |= {"task": w.task, "meta.episode": (*w.job, w.trial)}
         inputs = {k: v.to(device) for k, v in processor([sample], mode="infer").items()}
-        generator = w.generator if noise_per_episode else torch.Generator().manual_seed(seed)
+        generator = None if device_noise else w.generator if noise_per_episode else torch.Generator().manual_seed(seed)
         out = policy.predict_action(inputs, state=w.state, generator=generator)
         w.state = out.state
         actions = processor.postprocess_actions(out.actions, [sample])[0, :replan_steps].cpu().numpy()

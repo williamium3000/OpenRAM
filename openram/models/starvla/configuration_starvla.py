@@ -1,5 +1,5 @@
-"""StarVLA config (docs/models/starvla.md). Every StarVLA framework is a preset of these axes (backbone, head, ...);
-defaults are the released `StarVLA/Qwen3-VL-OFT-LIBERO-4in1` (framework QwenOFT) and its LIBERO eval. Re-implemented
+"""StarVLA config (docs/models/starvla.md). Every StarVLA framework is a preset of these axes (backbone: Qwen3-VL or
+Qwen2.5-VL, head, ...); defaults are the released `StarVLA/Qwen3-VL-OFT-LIBERO-4in1` (framework QwenOFT) and its LIBERO eval. Re-implemented
 from the spec: StarVLA's code (MIT + an extra attribution clause) is not copied (P9)."""
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from typing import ClassVar, Literal
 
 from openram.configuration_utils import PolicyConfig
 from openram.data.requirements import DataRequirements
+from openram.models.backbone.qwen2_5_vl import Qwen2_5VLConfig
 from openram.models.backbone.qwen3_vl import Qwen3VLConfig
 
 # The checkpoint's dataset_statistics.json `franka.action` min / max / mask (IPEC LIBERO 4 suites): actions are
@@ -28,13 +29,87 @@ class OFTHeadConfig:
     hidden_mult: int = 2
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class GR00THeadConfig:
+    """QwenGR00T's head: GR00T N1.5's flow-matching action head. A DiT (AdaLayerNorm on the flow time, cross-attention
+    to the VLM's whole last hidden state, every other block self-attention when `interleave_self_attention`) over
+    [`num_future_tokens` learned tokens, the noisy action chunk embedded with the discretized time]; the action decoder
+    reads the velocity off the last `chunk` outputs. Training: t = (s - Beta(alpha, beta)) / s, MSE on the velocity,
+    the batch repeated `repeated_diffusion_steps` times. Inference: `num_inference_steps` Euler steps from noise.
+    Defaults: the released LIBERO run (DiT-B, 16 layers)."""
+
+    input_embedding_dim: int = 768  # DiT-B: 12 heads x 64
+    attention_head_dim: int = 64
+    num_heads: int = 12
+    num_layers: int = 16
+    hidden_size: int = 1024  # the DiT's output width = the action decoder's
+    dropout: float = 0.2  # attention output (twice: the processor's and the block's final dropout) and feed-forward
+    interleave_self_attention: bool = True
+    max_seq_len: int = 1024  # learned positions of the action tokens
+    num_future_tokens: int = 32
+    noise_beta_alpha: float = 1.5
+    noise_beta_beta: float = 1.0
+    noise_s: float = 0.999
+    num_timestep_buckets: int = 1000
+    num_inference_steps: int = 4
+    # QwenGR00T reads `trainer.repeated_diffusion_steps` (default 4); the released config's
+    # `action_model.repeated_diffusion_steps` (8) is unused
+    repeated_diffusion_steps: int = 4
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class LayerwiseFMHeadConfig:
+    """QwenPI's head (LayerwiseFM): GR00T's flow-matching DiT blocks at the VLM's width (heads of `attention_head_dim`),
+    one per VLM layer, block i cross-attending the output of VLM layer i (every block: the "self-attention" blocks of
+    the interleaved layout get the VLM states too, as the reference runs them); the action decoder reads the last
+    block's output (the DiT's own output layers are unused). Training repeats the batch `repeated_diffusion_steps`
+    times (QwenPI hard-codes 2). Defaults: the released LIBERO run."""
+
+    attention_head_dim: int = 64
+    decoder_hidden_size: int = 1024
+    dropout: float = 0.2
+    max_seq_len: int = 1024
+    num_future_tokens: int = 32
+    noise_beta_alpha: float = 1.5
+    noise_beta_beta: float = 1.0
+    noise_s: float = 0.999
+    num_timestep_buckets: int = 1000
+    num_inference_steps: int = 4
+    repeated_diffusion_steps: int = 2
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FASTHeadConfig:
+    """QwenFast: actions as FAST tokens (physical-intelligence/fast: the chunk's DCT over time, x `scale`, rounded,
+    shifted by `min_token`, BPE-coded into `vocab_size` tokens), which are the VLM's added tokens `<robot_action_i>` =
+    `action_token_min + i`. Training: the VLM's next-token loss on the answer; inference: the VLM's `generate` with
+    the base VLM's generation config (sampling with a repetition penalty, temperature, top-k and top-p: top_k 1 makes
+    it greedy), its action tokens decoded. Defaults: the released LIBERO run (Qwen2.5-VL-3B-Instruct-Action)."""
+
+    action_token_min: int = 151665
+    vocab_size: int = 2048
+    scale: float = 10.0
+    min_token: int = -354
+    do_sample: bool = True
+    repetition_penalty: float = 1.05
+    temperature: float = 0.1
+    top_k: int = 1
+    top_p: float = 0.001
+    max_length: int = 4096  # prompt + generated
+    eos_token_ids: tuple[int, ...] = (151645, 151643)
+    pad_token_id: int = 151643
+
+
 @dataclasses.dataclass(kw_only=True, frozen=True)
 class StarVLAConfig(PolicyConfig):
     model_type: ClassVar[str] = "starvla"
 
-    backbone: Qwen3VLConfig = dataclasses.field(default_factory=Qwen3VLConfig)
-    head: Literal["oft"] = "oft"
+    backbone: Qwen3VLConfig | Qwen2_5VLConfig = dataclasses.field(default_factory=Qwen3VLConfig)
+    head: Literal["oft", "gr00t", "pi", "fast"] = "oft"
     oft: OFTHeadConfig = dataclasses.field(default_factory=OFTHeadConfig)
+    gr00t: GR00THeadConfig = dataclasses.field(default_factory=GR00THeadConfig)
+    pi: LayerwiseFMHeadConfig = dataclasses.field(default_factory=LayerwiseFMHeadConfig)
+    fast: FASTHeadConfig = dataclasses.field(default_factory=FASTHeadConfig)
 
     # actions: chunks of `chunk` steps (StarVLA past 0 + 1 + future `chunk - 1`) of `action_dim` values
     chunk: int = 8
@@ -42,10 +117,13 @@ class StarVLAConfig(PolicyConfig):
     action_min: tuple[float, ...] = LIBERO_ACTION_MIN
     action_max: tuple[float, ...] = LIBERO_ACTION_MAX
     action_mask: tuple[bool, ...] = LIBERO_ACTION_MASK
+    # training targets past the episode end: the last valid step ("first_last": starVLA f18fbc2 / 4924ce3, the Qwen3-VL
+    # releases) or zeros before normalization ("zero": 2318d9d, the Qwen2.5-VL releases)
+    action_padding: Literal["first_last", "zero"] = "first_last"
 
-    # prompt: `cot_prompt` with {instruction} = the task + " Please predict the next {chunk} robot actions:
-    # <action>{action_token * chunk}<action>."; the head reads the last hidden states at the last `chunk` positions of
-    # the action token's (first) id
+    # prompt: `cot_prompt` with {instruction} = the task, for "oft" + " Please predict the next {chunk} robot actions:
+    # <action>{action_token * chunk}<action>." (its head reads the last hidden states at the last `chunk` positions of
+    # the action token's (first) id); "gr00t" / "pi" cross-attend all positions; "fast" generates the answer
     cot_prompt: str = COT_PROMPT
     action_token: str = "🔍"
 
@@ -60,10 +138,9 @@ class StarVLAConfig(PolicyConfig):
             raise ValueError("cot_prompt must contain {instruction}")
 
     def prompt(self, task: str) -> str:
-        suffix = (
-            f" Please predict the next {self.chunk} robot actions: <action>{self.action_token * self.chunk}<action>."
-        )
-        return self.cot_prompt.replace("{instruction}", task + suffix)
+        if self.head == "oft":
+            task += f" Please predict the next {self.chunk} robot actions: <action>{self.action_token * self.chunk}<action>."
+        return self.cot_prompt.replace("{instruction}", task)
 
     def data_requirements(self) -> DataRequirements:
         return DataRequirements(

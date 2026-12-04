@@ -8,43 +8,12 @@ from typing import ClassVar
 
 from openram.configuration_utils import PolicyConfig
 from openram.data.requirements import DataRequirements
+from openram.models.backbone.qwen2_5_vl import Qwen2_5VLTextConfig, Qwen2_5VLVisionConfig
 
 # `physical-intelligence/libero` meta/stats.json `actions` min / max (float32 values; = the checkpoint's
 # dataset_stats.pkl): the action range mapped to the integers 0..num_bins.
 LIBERO_ACTION_MIN = (-0.9375, -0.9375, -0.9375, -0.2582142949104309, -0.375, -0.3675000071525574, -1.0)
 LIBERO_ACTION_MAX = (0.9375, 0.9375, 0.9375, 0.3557142913341522, 0.375, 0.375, 1.0)
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class TextConfig:
-    """Qwen2.5-VL-3B language model."""
-
-    vocab_size: int = 151936
-    hidden_size: int = 2048
-    intermediate_size: int = 11008
-    num_layers: int = 36
-    num_heads: int = 16
-    num_kv_heads: int = 2
-    rope_theta: float = 1000000.0
-    mrope_section: tuple[int, ...] = (16, 24, 24)  # rotary pairs for the temporal / height / width position ids
-    rms_norm_eps: float = 1e-6
-    tie_word_embeddings: bool = True
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class VisionConfig:
-    """Qwen2.5-VL ViT: 14 px patches over 2 frames, window attention but in `fullatt_blocks`, 2x2 patch merger."""
-
-    depth: int = 32
-    hidden_size: int = 1280
-    intermediate_size: int = 3420
-    num_heads: int = 16
-    patch_size: int = 14
-    temporal_patch_size: int = 2
-    spatial_merge_size: int = 2
-    window_size: int = 112
-    fullatt_blocks: tuple[int, ...] = (7, 15, 23, 31)
-    out_hidden_size: int = 2048
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -64,8 +33,8 @@ class TokenIds:
 class VLA0Config(PolicyConfig):
     model_type: ClassVar[str] = "vla0"
 
-    text: TextConfig = dataclasses.field(default_factory=TextConfig)
-    vision: VisionConfig = dataclasses.field(default_factory=VisionConfig)
+    text: Qwen2_5VLTextConfig = dataclasses.field(default_factory=Qwen2_5VLTextConfig)  # Qwen2.5-VL-3B
+    vision: Qwen2_5VLVisionConfig = dataclasses.field(default_factory=Qwen2_5VLVisionConfig)
     token_ids: TokenIds = dataclasses.field(default_factory=TokenIds)
 
     # actions: `horizon` steps of `action_dim` values, each written as an integer 0..num_bins of the range [min, max]

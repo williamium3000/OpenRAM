@@ -144,3 +144,35 @@ def test_raw_actions_are_sent_unchanged(monkeypatch):
     actions = [[0.3, 0.1, 0.2, 0.0, 0.0, 0.0, -0.3], [0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.9999]]
     assert e.step(actions)[1:] == (False, 2)
     assert sim.calls[2:] == actions
+
+
+def test_lerobot_protocol(monkeypatch):
+    """LeRobot v0.4.0's LiberoEnv: one reset on construction, then per episode seed + trial, init state 0 *before* the
+    reset (so unused), float32 actions, success also from check_success()."""
+
+    class LeRobotSim(FakeSim):
+        def seed(self, seed):
+            self.calls.append(("seed", seed))
+
+        def reset(self):
+            super().reset()
+            self.x = 0.0
+            return raw_obs()
+
+        def step(self, action):  # the no-op waits are lists (as LeRobot's), the policy's actions float32 arrays
+            if not isinstance(action, list):
+                assert isinstance(action, np.ndarray) and action.dtype == np.float32
+                action = action.tolist()
+            return super().step(action)
+
+        def check_success(self):
+            return self.x >= 0.5
+
+    sim = LeRobotSim()
+    monkeypatch.setattr(libero, "make_sim", lambda suite, task_id, seed: (sim, "t", np.arange(3.0)[:, None]))
+    e = libero.LiberoEnv("libero_goal", 0, seed=1000, image_size=(8, 8), max_steps=5, num_steps_wait=1,
+                         raw_actions=True, lerobot=True)  # fmt: skip
+    assert sim.calls == ["reset"]
+    e.reset(trial=2)
+    assert sim.calls == ["reset", ("seed", 1002), ("init", 0.0), "reset", [0, 0, 0, 0, 0, 0, -1]]
+    assert e.step([[0.25] + [0.0] * 6] * 3)[1:] == (True, 2)

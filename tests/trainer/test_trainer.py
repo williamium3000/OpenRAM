@@ -245,11 +245,18 @@ def test_tied_weights_export_loads(tmp_path):
     torch.testing.assert_close(exported.denoiser[2].weight, _full_state(policy)["denoiser.2.weight"], rtol=0, atol=0)
 
 
-def test_float32_kept_modules_are_computed_in_float32(tmp_path):
+def test_float32_kept_modules_are_computed_and_exported_in_float32(tmp_path):
     args, policy, processor, data = toy_recipe.recipe(
         str(tmp_path / "run"), fp32_layer=True, max_steps=2, param_dtype="bfloat16"
     )
+    assert args.master_weights
     train(args, policy, processor, data)
+    from safetensors.torch import load_file
+
+    exported = load_file(str(tmp_path / "run" / "policy" / "step_000002" / "model.safetensors"))
+    assert exported["denoiser.0.weight"].dtype == torch.float32  # as computed (not rounded to bf16)
+    assert exported["denoiser.2.weight"].dtype == torch.bfloat16
+    torch.testing.assert_close(exported["denoiser.0.weight"], _full_state(policy)["denoiser.0.weight"], rtol=0, atol=0)
 
 
 def test_lr_groups_give_modules_their_own_lr(tmp_path):
@@ -264,11 +271,73 @@ def test_lr_groups_give_modules_their_own_lr(tmp_path):
     assert changed == {k for k in before if k.startswith("obs_encoder.")}
 
 
+def test_lr_delays_hold_parameters_at_lr_zero(tmp_path):
+    """SimVLA's freeze_steps: the delayed parameters keep their values for the first steps, the others train."""
+    run = tmp_path / "run"
+    args, policy, processor, data = toy_recipe.recipe(str(run), max_steps=2, warmup_ratio=0.0,
+                                                      lr_delays={"obs_encoder": 2, "denoiser.0.bias": 2})  # fmt: skip
+    before = {k: v.clone() for k, v in policy.state_dict().items()}
+    train(args, policy, processor, data)
+    changed = {k for k, v in _full_state(policy).items() if not torch.equal(before[k], v)}
+    assert changed == {k for k in before if k.startswith("denoiser.") and k != "denoiser.0.bias"}
+
+
+def test_lr_delays_resume_and_reject_unknown_names(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    train(*toy_recipe.recipe(str(a), max_steps=4, lr_delays={"obs_encoder": 2}))
+    train(*toy_recipe.recipe(str(b), max_steps=2, lr_delays={"obs_encoder": 2}))
+    train(*toy_recipe.recipe(str(b), max_steps=4, lr_delays={"obs_encoder": 2}))  # resumes at step 2
+    assert [m["loss"] for m in _metrics(b)] == [m["loss"] for m in _metrics(a)]
+    with pytest.raises(ValueError, match="obs_encodr"):
+        train(*toy_recipe.recipe(str(tmp_path / "c"), max_steps=1, lr_delays={"obs_encodr": 2}))
+
+
+def test_lerobot_schedule(tmp_path):
+    run = tmp_path / "run"
+    train(*toy_recipe.recipe(str(run), max_steps=5, lerobot_schedule=(2, 4), min_lr_ratio=0.1))
+    want = [
+        1 / 3,
+        (1 / 3 - 1) * 0.5 + 1,
+        *((0.9 * 0.5 * (1 + math.cos(math.pi * min(s, 4) / 4)) + 0.1) for s in (2, 3, 4)),
+    ]
+    assert [m["lr"] for m in _metrics(run)] == [3e-3 * w for w in want]
+
+
 def test_total_steps_sets_the_schedule_and_the_run_length(tmp_path):
     run = tmp_path / "run"
     train(*toy_recipe.recipe(str(run), total_steps=5, hf_warmup=True, warmup_ratio=0.2, min_lr_ratio=0.0))
     lrs = [m["lr"] for m in _metrics(run)]  # 10 samples / batch 4: 3 steps per epoch, 5 steps over 2 epochs
     assert lrs == [0.0, *(3e-3 * (1 + math.cos(math.pi * s / 4)) / 2 for s in (0, 1, 2, 3))]
+
+
+def test_torch_clipping_is_torchs_clip_grad_norm():
+    from openram.trainer.trainer import clip_grad_norm_torch
+
+    torch.manual_seed(0)
+    a = [torch.nn.Parameter(torch.randn(5, dtype=d)) for d in (torch.bfloat16, torch.float32, torch.bfloat16)]
+    b = [torch.nn.Parameter(p.detach().clone()) for p in a]
+    for p, q in zip(a, b, strict=True):
+        p.grad = torch.randn_like(p) * 3
+        q.grad = p.grad.clone()
+    assert torch.equal(clip_grad_norm_torch(a, 1.0), torch.nn.utils.clip_grad_norm_(b, 1.0))
+    assert all(torch.equal(p.grad, q.grad) for p, q in zip(a, b, strict=True))  # pyright: ignore[reportArgumentType]
+
+
+def test_default_clipping_scales_the_replicated_gradients():
+    """The default path with replicated (float32-kept) parameters clips them too (a regression: it once passed the
+    gradients to `clip_grads_with_norm_`, which reads `.grad`, so nothing was clipped)."""
+    from openram.trainer.trainer import clip_grad_norm
+
+    torch.manual_seed(0)
+    a = [torch.nn.Parameter(torch.randn(5)) for _ in range(3)]
+    b = [torch.nn.Parameter(p.detach().clone()) for p in a]
+    for p, q in zip(a, b, strict=True):
+        p.grad = torch.randn_like(p) * 3
+        q.grad = p.grad.clone()
+    norm = clip_grad_norm(a, a, 1.0)  # (single process: every parameter replicated, none sharded)
+    torch.testing.assert_close(norm, torch.nn.utils.clip_grad_norm_(b, 1.0))
+    assert norm > 1 and all(torch.allclose(p.grad, q.grad) for p, q in zip(a, b, strict=True))  # pyright: ignore[reportArgumentType]
+    assert torch.nn.utils.get_total_norm([p.grad for p in a]) < 1.0 + 1e-5  # pyright: ignore[reportArgumentType]
 
 
 def test_deepspeed_clipping_formula():
@@ -291,3 +360,19 @@ def test_deepspeed_clipping_formula():
     for group, gs in zip(groups, grads, strict=True):
         for p, x in zip(group, gs, strict=True):
             assert p.grad is not None and torch.equal(p.grad, x.mul_(1.0 / scale))
+
+
+def test_autocast_runs_the_forward_in_the_autocast_dtype(tmp_path, monkeypatch):
+    """float32 weights, forward under autocast (Lightning's bf16-mixed, LeWM); gradients and weights stay float32."""
+    seen = []
+    forward = ToyPolicy.forward
+
+    def recording_forward(self, **inputs):
+        seen.append((torch.is_autocast_enabled("cpu"), torch.get_autocast_dtype("cpu")))
+        return forward(self, **inputs)
+
+    monkeypatch.setattr(ToyPolicy, "forward", recording_forward)
+    args, policy, processor, data = toy_recipe.recipe(str(tmp_path / "run"), max_steps=2, autocast_dtype="bfloat16")
+    train(args, policy, processor, data)
+    assert seen == [(True, torch.bfloat16)] * 2
+    assert all(p.dtype == torch.float32 for p in policy.parameters())

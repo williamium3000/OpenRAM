@@ -173,8 +173,9 @@ def test_v21_frames_are_the_nearest_to_each_timestamp(tmp_path):
 
 def test_v21_frames_the_reader_cannot_decode_are_listed(tmp_path):
     """A corrupt packet (FFV1 with slice CRCs, every frame a keyframe): one decoding pass fails, the per-row fallback
-    reads the rest; the rows it cannot read are stored black and listed in meta/unreadable_frames.json: the corrupt
-    frame and the one before it (the reader decodes one frame past its target to see the distance grow)."""
+    reads the rest; the rows it cannot read are listed in meta/unreadable_frames.json: the corrupt frame and the one
+    before it (the reader decodes one frame past its target to see the distance grow). The one before is stored as
+    decoded (StarVLA 2318d9d's reader stops at it), the corrupt one black."""
     if not _can_encode("ffv1"):
         pytest.skip("ffmpeg with ffv1 / torchcodec not available")
     av = pytest.importorskip("av")
@@ -193,7 +194,7 @@ def test_v21_frames_the_reader_cannot_decode_are_listed(tmp_path):
     assert json.loads((dst / "meta" / "unreadable_frames.json").read_text()) == [["image", 1, 1], ["image", 1, 2]]
     ds = LeRobotDataset(dst, {"image": [0]})
     for i in range(len(ds)):
-        want = np.zeros((16, 16, 3), np.uint8) if i in (4, 5) else pixels(i)
+        want = np.zeros((16, 16, 3), np.uint8) if i == 5 else pixels(i)
         assert torch.equal(ds[i]["image"][0], torch.from_numpy(want)), i
 
 

@@ -1,5 +1,6 @@
 # Claude Code config/state lives here; never commit it.
 /claude/
+/.claude/worktrees/
 .venv/
 __pycache__/
 *.py[cod]

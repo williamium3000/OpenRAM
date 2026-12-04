@@ -32,13 +32,54 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from starvla_data import four_suites  # pyright: ignore[reportMissingImports]
 
 OPENRAM = Path(os.path.expanduser("~/openram"))
-REF = OPENRAM / "third_party/starVLA/f18fbc2"
-RUN = OPENRAM / "models/StarVLA/Qwen3-VL-OFT-LIBERO-4in1"
-BASE = OPENRAM / "models/Qwen/Qwen3-VL-4B-Instruct"
+# the released run, the starVLA commit before its upload, its base VLM (docs/models/starvla.md; as scripts/parity/starvla.py)
+REF = OPENRAM / "third_party/starVLA" / os.environ.get("STARVLA_REF", "f18fbc2")
+RUN = OPENRAM / "models/StarVLA" / os.environ.get("STARVLA_RUN", "Qwen3-VL-OFT-LIBERO-4in1")
+BASE = OPENRAM / "models/Qwen" / os.environ.get("STARVLA_BASE", "Qwen3-VL-4B-Instruct")
 DATA = OPENRAM / "data/lerobot/IPEC-COMMUNITY"
-LAYERS, BATCH, STEPS, WARMUP, TOTAL = 4, 4, 4, 2, 8
+LAYERS, BATCH, STEPS, WARMUP, TOTAL, SEED = 4, 4, 4, 2, 8, 1234
+
+
+def cut_qwenpi() -> None:
+    """QwenPI hard-codes 36 VLM layers (one head block each): re-run its module with LAYERS (the cut model's), which
+    re-registers the framework. Call after REF is on sys.path."""
+    import inspect
+
+    import starVLA.model.framework.QwenPI as m
+
+    src = inspect.getsource(m)
+    old = "num_vl_layers, llm_hidden_size = 36,"
+    assert src.count(old) == 1, "QwenPI changed: update cut_qwenpi"
+    exec(compile(src.replace(old, f"num_vl_layers, llm_hidden_size = {LAYERS},"), m.__file__, "exec"), m.__dict__)
+
+
+def run_config(layers: int | None = None):
+    """Our config of the released run (`config_from_run`: its backbone by the base VLM, chunk, prompt, statistics),
+    optionally cut to `layers` decoder layers."""
+    from openram.models.starvla.convert_starvla_checkpoint import config_from_run
+
+    c = config_from_run(RUN, BASE)
+    if layers is None:
+        return c
+    text = dataclasses.replace(c.backbone.text, num_layers=layers)
+    return dataclasses.replace(c, backbone=dataclasses.replace(c.backbone, text=text))
+
+
+def run_optim() -> dict:
+    """The released run's optimizer / schedule (config.yaml `trainer`) as `TrainingArguments` fields: lr groups,
+    AdamW, cosine_with_min_lr's floor (relative to the base lr, as transformers computes it), clipping."""
+    import yaml
+
+    t = yaml.safe_load((RUN / "config.yaml").read_text())["trainer"]
+    lr = t["learning_rate"]
+    return {
+        "lr": lr["base"], "lr_groups": {"head": lr["action_model"], "backbone": lr["qwen_vl_interface"]},
+        "betas": tuple(t["optimizer"]["betas"]), "weight_decay": t["optimizer"]["weight_decay"],
+        "min_lr_ratio": t["scheduler_specific_kwargs"]["min_lr"] / lr["base"], "max_grad_norm": t["gradient_clipping"],
+    }  # fmt: skip
 
 
 def sha(t: torch.Tensor) -> str:
@@ -46,7 +87,8 @@ def sha(t: torch.Tensor) -> str:
 
 
 def trunc(out: str) -> None:
-    """Qwen3-VL-4B-Instruct with the decoder layers >= LAYERS dropped (config.json `num_hidden_layers` = LAYERS)."""
+    """The base VLM with the decoder layers >= LAYERS dropped (config.json `num_hidden_layers` = LAYERS and
+    `layer_types` cut, at the top and / or under `text_config`; the layers under `model.language_model.` or `model.`)."""
     from safetensors.torch import load_file, save_file
 
     dst = Path(out)
@@ -55,14 +97,18 @@ def trunc(out: str) -> None:
         if f.is_file() and not f.name.startswith("model.safetensors") and not f.name.endswith(".safetensors"):
             (dst / f.name).write_bytes(f.read_bytes())
     cfg = json.loads((BASE / "config.json").read_text())
-    cfg["text_config"]["num_hidden_layers"] = LAYERS
-    (dst / "config.json").write_text(json.dumps(cfg, indent=2))
+    for c in (cfg, cfg.get("text_config", {})):  # (Qwen2.5-VL saved by transformers >= 4.52 has both)
+        if "num_hidden_layers" in c:
+            c["num_hidden_layers"] = LAYERS
+        if "layer_types" in c:  # (transformers >= 4.57 checks its length against num_hidden_layers)
+            c["layer_types"] = c["layer_types"][:LAYERS]
     index = json.loads((BASE / "model.safetensors.index.json").read_text())["weight_map"]
+    prefix = next(p for p in ("model.language_model.layers.", "model.layers.") if any(k.startswith(p) for k in index))
+    (dst / "config.json").write_text(json.dumps(cfg, indent=2))
     sd = {}
     for shard in sorted(set(index.values())):
         for k, v in load_file(str(BASE / shard)).items():
-            parts = k.split(".")
-            if k.startswith("model.language_model.layers.") and int(parts[3]) >= LAYERS:
+            if k.startswith(prefix) and int(k.removeprefix(prefix).split(".")[0]) >= LAYERS:
                 continue
             sd[k] = v
     save_file(sd, str(dst / "model.safetensors"), metadata={"format": "pt"})
@@ -74,10 +120,13 @@ def trunc(out: str) -> None:
 def ref(cut: str, out: str) -> None:
     os.chdir(REF)
     sys.path.insert(0, str(REF))
+    four_suites()
     os.environ["WANDB_MODE"] = "disabled"
     from omegaconf import OmegaConf
 
     cfg = OmegaConf.load(RUN / "config.yaml")
+    if cfg.framework.name == "QwenPI":
+        cut_qwenpi()
     cfg.framework.qwenvl.base_vlm = cut
     cfg.datasets.vla_data.data_root_dir = str(DATA)
     cfg.datasets.vla_data.per_device_batch_size = BATCH
@@ -117,9 +166,17 @@ def ref(cut: str, out: str) -> None:
         return inputs
 
     module.qwen_vl_interface.build_qwenvl_inputs = recording_build
-    module.l1_loss.register_forward_hook(
-        lambda m, a, o: rec.update(pred=a[0].detach().cpu().clone(), target=a[1].detach().cpu().clone())
-    )
+    if cfg.framework.name == "QwenFast":  # the targets are the labels (in the recorded inputs); no head output
+        rec.update(pred=None, target=None)
+    elif hasattr(module, "l1_loss"):  # QwenOFT: the regression and its targets
+        module.l1_loss.register_forward_hook(
+            lambda m, a, o: rec.update(pred=a[0].detach().cpu().clone(), target=a[1].detach().cpu().clone())
+        )
+    else:  # flow heads: the (repeated) targets the head gets, the action decoder's output
+        module.action_model.register_forward_pre_hook(lambda m, a: rec.update(target=a[1].detach().cpu().clone()))
+        module.action_model.action_decoder.register_forward_hook(
+            lambda m, a, o: rec.update(pred=o.detach().cpu().clone())
+        )
     for p in module.parameters():
         if p.requires_grad:
             p.register_hook(lambda g, n=names[p]: rec["grads"].__setitem__(n, sha(g)))
@@ -135,6 +192,7 @@ def ref(cut: str, out: str) -> None:
             examples.append(mix[i])
         rec["grads"] = {}
         lr = [g["lr"] for g in optimizer.param_groups]
+        torch.manual_seed(SEED + s)  # the flow heads' noise, times and dropout: the same draws on both sides
         loss = trainer._train_step(examples)["action_dit_loss"]
         steps.append({"lr": lr, "loss": loss, "grad_norm": float(engine.get_global_grad_norm()),
                       "inputs": rec["inputs"], "pred": rec["pred"], "target": rec["target"], "grads": rec["grads"],
@@ -153,22 +211,24 @@ def ref(cut: str, out: str) -> None:
 def ours(cut: str, ref_file: str, run_dir: str) -> None:
     import torch.distributed as dist
 
-    from openram.models.starvla import StarVLAConfig, StarVLAProcessor
+    from openram.models.starvla import StarVLAProcessor
     from openram.models.starvla.convert_starvla_checkpoint import init_policy, rename
     from openram.trainer import TrainingArguments, train
     from openram.trainer.sampler import ResumableSampler
 
     r = torch.load(ref_file, weights_only=False)
-    base = StarVLAConfig()
-    config = dataclasses.replace(
-        base,
-        backbone=dataclasses.replace(base.backbone, text=dataclasses.replace(base.backbone.text, num_layers=LAYERS)),
-    )
+    config = run_config(LAYERS)
     policy = init_policy(cut, config)
-    policy.head.load_state_dict(
-        {rename("action_model." + k).removeprefix("head."): v for k, v in r["init_head"].items()}
-    )
-    processor = StarVLAProcessor(config, tokenizer_file=Path(cut) / "tokenizer.json")
+    if config.head != "fast":  # (QwenFast's head is the lm_head tied to the base VLM's embeddings: nothing fresh)
+        policy.head.load_state_dict(
+            {
+                n.removeprefix("head."): v
+                for k, v in r["init_head"].items()
+                if (n := rename("action_model." + k, config.head))
+            }
+        )
+    fast = OPENRAM / "models/physical-intelligence/fast/tokenizer.json" if config.head == "fast" else None
+    processor = StarVLAProcessor(config, tokenizer_file=Path(cut) / "tokenizer.json", fast_tokenizer_file=fast)
     samples = []
     for x in r["raw"]:
         (prim,), (wrist,) = ([v for k, v in x["video"].items() if ("wrist" in k) == w] for w in (False, True))
@@ -177,10 +237,9 @@ def ours(cut: str, ref_file: str, run_dir: str) -> None:
                         "action": torch.from_numpy(x["action"]).float(),
                         "action.is_pad": torch.zeros(len(x["action"]), dtype=torch.bool)})  # fmt: skip
     args = TrainingArguments(
-        output_dir=run_dir, batch_size=BATCH, num_epochs=1, total_steps=TOTAL, max_steps=STEPS, lr=2.5e-5,
-        lr_groups={"head": 1e-4, "backbone": 1e-5}, betas=(0.9, 0.95), weight_decay=1e-8, hf_warmup=True,
-        warmup_ratio=WARMUP / TOTAL, min_lr_ratio=1e-6 / 2.5e-5, max_grad_norm=1.0, deepspeed_clipping=True,
-        cast_forward_inputs=False, seed=42, log_every=1,
+        output_dir=run_dir, batch_size=BATCH, num_epochs=1, total_steps=TOTAL, max_steps=STEPS, hf_warmup=True,
+        warmup_ratio=WARMUP / TOTAL, deepspeed_clipping=True, cast_forward_inputs=False, seed=42, log_every=1,
+        **run_optim(),
     )  # fmt: skip
     dist.init_process_group("nccl")
     torch.cuda.set_device(0)
@@ -203,17 +262,14 @@ def ours(cut: str, ref_file: str, run_dir: str) -> None:
     trainer_module.clip_grad_norm_deepspeed = recording_clip
 
     def record_inputs(module, args_, kwargs):
+        torch.manual_seed(SEED + len(rec["steps"]))  # as the reference before each step
         rec["steps"].append({"inputs": {k: v.detach().cpu().clone() for k, v in kwargs.items()}})
 
     policy.register_forward_pre_hook(record_inputs, with_kwargs=True)
-    head_fwd = policy.head.forward
-
-    def recording_head(x):
-        y = head_fwd(x)
-        rec["steps"][-1]["pred"] = y.detach().cpu().clone()
-        return y
-
-    policy.head.forward = recording_head
+    # the regression (QwenOFT) or the action decoder's output (flow heads)
+    if config.head != "fast":  # (QwenFast: compared through its labels and loss)
+        recorded = policy.head if config.head == "oft" else policy.head.action_decoder
+        recorded.register_forward_hook(lambda m, a, o: rec["steps"][-1].__setitem__("pred", o.detach().cpu().clone()))
     train(args, policy, processor, dataset)
     rec["masters"] = {n: sha(p.to_local()) for n, p in policy.named_parameters() if p.requires_grad}  # one rank
     torch.save(rec, Path(run_dir) / "ours_steps.pt")
@@ -226,7 +282,8 @@ def compare(ref_file: str, run_dir: str) -> None:
     r = torch.load(ref_file, weights_only=False)
     o = torch.load(Path(run_dir) / "ours_steps.pt", weights_only=False)
     metrics = [json.loads(x) for x in (Path(run_dir) / "metrics.jsonl").read_text().splitlines()]
-    to_ref = {rename(k): k for k in r["masters"]}  # our name -> theirs
+    config = run_config()
+    to_ref = {n: k for k in r["masters"] if (n := rename(k, config.head))}  # our name -> theirs (all we load)
     print(json.dumps(r["facts"], indent=1))
     ok = len(r["steps"]) == len(o["steps"]) == len(metrics)
     for s, (a, b, m) in enumerate(zip(r["steps"], o["steps"], metrics, strict=False)):
@@ -234,8 +291,15 @@ def compare(ref_file: str, run_dir: str) -> None:
         same = {
             k: torch.equal(ri[k], oi[k]) for k in ("input_ids", "attention_mask", "pixel_values", "image_grid_thw")
         }
-        same["targets"] = torch.equal(a["target"], oi["actions"])
-        same["pred"] = torch.equal(a["pred"], b["pred"])
+        if config.head == "fast":
+            same["targets"] = torch.equal(ri["labels"], oi["labels"])
+        elif config.head == "oft":
+            same["targets"] = torch.equal(a["target"], oi["actions"])
+        else:  # the head's targets: in the VLM's dtype, the batch repeated
+            r_ = (config.gr00t if config.head == "gr00t" else config.pi).repeated_diffusion_steps
+            same["targets"] = torch.equal(a["target"], oi["actions"].to(a["target"].dtype).repeat(r_, 1, 1))
+        if config.head != "fast":
+            same["pred"] = torch.equal(a["pred"], b["pred"])
         same["loss"], same["grad_norm"] = a["loss"] == m["loss"], a["grad_norm"] == m["grad_norm"]
         g = sum(a["grads"].get(to_ref[k]) == v for k, v in b["grads"].items())
         ok &= all(same.values()) and g == len(a["grads"]) == len(b["grads"])
@@ -243,8 +307,9 @@ def compare(ref_file: str, run_dir: str) -> None:
               f"{m['grad_norm']!r}; lr {a['lr']} vs {m['lr']!r}; gradients identical {g} / {len(a['grads'])} "
               f"(ours {len(b['grads'])})")  # fmt: skip
     same = sum(r["masters"].get(to_ref[k]) == v for k, v in o["masters"].items())
-    ok &= same == len(r["masters"]) == len(o["masters"])
-    print(f"float32 masters after the last step identical {same} / {len(r['masters'])} (ours {len(o['masters'])})")
+    ok &= same == len(to_ref) == len(o["masters"])
+    print(f"float32 masters after the last step identical {same} / {len(to_ref)} (ours {len(o['masters'])}; the "
+          f"reference's unused ones not compared: {len(r['masters']) - len(to_ref)})")  # fmt: skip
     print("TRAIN_PARITY_PASS" if ok else "TRAIN_PARITY_FAIL")
     sys.exit(0 if ok else 1)
 

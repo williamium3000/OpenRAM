@@ -6,46 +6,24 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file
 
+from openram.models.backbone.qwen2_5_vl.modeling_qwen2_5_vl import check_hf_config, load_hf_state_dict
 from openram.models.vla0.configuration_vla0 import VLA0Config
 from openram.models.vla0.modeling_vla0 import TextRotaryEmbedding, VisionRotaryEmbedding, VLA0Policy
 from openram.models.vla0.processing_vla0 import VLA0Processor
-
-
-def check_hf_config(model_dir: str | Path, config: VLA0Config) -> None:
-    """The HF config must describe `config`'s network (a silent mismatch would load into the wrong shapes)."""
-    hf = json.loads((Path(model_dir) / "config.json").read_text())
-    v, t = hf["vision_config"], config.text
-    got = (hf["vocab_size"], hf["hidden_size"], hf["intermediate_size"], hf["num_hidden_layers"],
-           hf["num_attention_heads"], hf["num_key_value_heads"], hf["rope_theta"], tuple(hf["rope_scaling"]["mrope_section"]),
-           hf["rms_norm_eps"], hf["tie_word_embeddings"], hf["image_token_id"], hf["vision_start_token_id"],
-           v["depth"], v["hidden_size"], v["intermediate_size"], v["num_heads"], v["patch_size"],
-           v["temporal_patch_size"], v["spatial_merge_size"], v["window_size"], tuple(v["fullatt_block_indexes"]),
-           v["out_hidden_size"])  # fmt: skip
-    c = config.vision
-    want = (t.vocab_size, t.hidden_size, t.intermediate_size, t.num_layers, t.num_heads, t.num_kv_heads, t.rope_theta,
-            t.mrope_section, t.rms_norm_eps, t.tie_word_embeddings, config.token_ids.image_pad,
-            config.token_ids.vision_start, c.depth, c.hidden_size, c.intermediate_size, c.num_heads, c.patch_size,
-            c.temporal_patch_size, c.spatial_merge_size, c.window_size, c.fullatt_blocks, c.out_hidden_size)  # fmt: skip
-    if got != want:
-        raise ValueError(f"{model_dir}/config.json does not match the VLA0Config: {got} != {want}")
 
 
 def load_policy(model_dir: str | Path, config: VLA0Config | None = None) -> VLA0Policy:
     """The checkpoint's weights (bf16, as stored) in a `VLA0Policy`, built on the meta device; the RoPE frequencies
     are computed in float32, as `from_pretrained(torch_dtype=bfloat16)` leaves them."""
     config = config or VLA0Config()
-    check_hf_config(model_dir, config)
-    index = json.loads((Path(model_dir) / "model.safetensors.index.json").read_text())["weight_map"]
-    sd: dict[str, torch.Tensor] = {}
-    for shard in sorted(set(index.values())):
-        sd |= load_file(str(Path(model_dir) / shard))
+    t = config.token_ids
+    check_hf_config(model_dir, config.text, config.vision, t.image_pad, t.vision_start)
+    sd = load_hf_state_dict(model_dir)
     if config.text.tie_word_embeddings:
         sd["lm_head.weight"] = sd["model.embed_tokens.weight"]
     with torch.device("meta"):

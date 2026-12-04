@@ -443,6 +443,26 @@ reader、整数帧索引、元数据校验、按 embodiment 计算统计量（�
    有 ckpt 的组合做 eval + 训练 per-bit 对齐与性能复现。分三层：核心（Qwen2.5/3-VL × OFT / GR00T / PI / FAST）、
    WM4A（Wan / Cosmos 特征）+ VM4A（ACT、Diffusion Policy，即原名单 1、2 号）、长尾 framework。
    代码是 MIT + 附加署名条款，按 P9 不拷贝，只重写；参考代码在隔离环境运行导出 fixture。验收清单见 `docs/models/starvla.md`。
+   2026-11-30：完整训练复现只保留已做的 FastWAM、ImageWAM、π0.5、ReconVLA、VLA-0 和 StarVLA Qwen3-VL-OFT；其余模型
+   只做 eval + 训练 per-bit 对齐（无发布 ckpt 的只做训练），包括 StarVLA 第一、二层其余 framework，以及
+   **GR00T N1.7**（`nvidia/GR00T-N1.7-LIBERO`，每个 suite 一个 ckpt；取代 N1.x 的旧版本）、**Cosmos Policy**
+   （`nvidia/Cosmos-Policy-LIBERO-Predict2-2B`）、**LingBot-VA**（`robbyant/lingbot-va-posttrain-libero-long`）、
+   新加入的 **DreamZero**（GEAR，14B 视频扩散 WAM，`GEAR-Dreams/DreamZero-DROID`，无 LIBERO，仿真评测为 DROID
+   sim-evals），以及发布后的 **GR00T 2（N2）**（基于 DreamZero）。
+   其中 GR00T N1.7、Cosmos Policy、LingBot-VA 另做一次完整训练，用我们自己的配置（按我们的算力定，不必照搬官方 recipe，
+   如 Cosmos Policy 官方是 64 张 H100、batch 1920），达到官方微调成绩即算复现；与官方 recipe 的差异记入各模型文档。
+   2026-11-30：加入 JEPA 策略线（预测 JEPA 特征空间里的未来，补全“预测什么样的未来”这条对照轴：不预测 / JEPA 特征 /
+   单帧图像 / VAE latent 视频 / 测试时规划），全部先 eval + 训练 per-bit 对齐，再做完整训练：**VLA-JEPA**（基于 starVLA，
+   Qwen3-VL-2B + V-JEPA2，HF `ginwind/VLA-JEPA`）、**V-JEPA Policy**（冻结 V-JEPA 2.1 + 未来预测器，ckpt 未发布，先 T + P）、
+   **JEPA-WAM**（HF `CokeAnd1ce/JEPA_WAM`，另有 π0.5 版）、**V-JEPA 2-AC**（`vjepa2-ac-vitg.pt`，DROID 训练，图像目标 MPC 规划；
+   只有真机评测，只做 eval + 训练 per-bit 对齐，不做完整训练）、**LeWorldModel**（`lucas-maes/le-wm`，从像素端到端训练的 JEPA 世界模型，
+   预测 loss + SIGReg，约 15M 参数，单卡几小时；PushT / TwoRoom / Reacher / OGBench Cube 上做图像目标 MPC 规划，
+   ckpt 和数据在 HF `quentinll/lewm`；是“测试时规划”这一臂在仿真里可完整复现的代表）。前四者共用新的
+   `models/backbone/vjepa2`。
+   2026-11-30：加入 SmolVLM 系列，全部 eval + 训练 per-bit 对齐后做完整训练，共用新的 `models/backbone/smolvlm`；
+   同一个 0.5B 主干配三种动作输出，构成动作头的对照：**SmolVLA**（LeRobot，flow matching 动作专家，
+   `HuggingFaceVLA/smolvla_libero`）、**VLA-0-Smol**（VLA-0 配方，文本动作，LIBERO 94.1，`Robot-Learning-Collective/VLA-0-Smol`）、
+   **SimVLA**（轻量连续动作头，LIBERO 98.6，`YuankaiLuo/SimVLA-LIBERO`；其受控消融显示训练过程是最大的影响因素）。
 2. **算力与环境**：
    - 开发机是 Mac mini，tiny 测试可以在 CPU 或 MPS 上跑。
    - GPU 测试、fixture 导出和训练在哪里跑？集群用 Slurm 还是 k8s？

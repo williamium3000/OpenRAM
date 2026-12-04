@@ -22,14 +22,18 @@ def script():
     return module
 
 
-@pytest.mark.parametrize(("model", "raw"), [("fast_wam", False), ("image_wam", False), ("pi05", True), ("vla0", True)])
+@pytest.mark.parametrize(
+    ("model", "raw"),
+    [("fast_wam", False), ("image_wam", False), ("pi05", True), ("vla0", True), ("smolvla", True), ("simvla", True)],
+)
 def test_evaluate_glue_for_every_model(script, monkeypatch, tmp_path, model, raw):
     captured = {}
     monkeypatch.setattr(script.libero, "evaluate", lambda *a, **kw: captured.update(kw))
     monkeypatch.setenv("OPENRAM_ROOT", str(tmp_path))
     config = model_classes(model)[0]()
     args = argparse.Namespace(model=model, num_trials=1, seed=7, replan_steps=1, num_workers=1, sim_env="x",
-                              run_dir=tmp_path, num_steps_wait=10, max_steps=None, episodes_per_env=None)  # fmt: skip
+                              run_dir=tmp_path, num_steps_wait=10, max_steps=None, episodes_per_env=None,
+                              preset=None)  # fmt: skip
     script.evaluate(SimpleNamespace(config=config), None, {}, args, [("libero_goal", 0)], None)
     size = captured["image_size"]
     assert len(size) == 2 and all(isinstance(x, int) and x > 0 for x in size)
@@ -38,6 +42,8 @@ def test_evaluate_glue_for_every_model(script, monkeypatch, tmp_path, model, raw
 
 L = "libero_goal"
 OPENPI_MAX = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520, "libero_90": 400}
+LEROBOT_MAX = {"libero_spatial": 280, "libero_object": 280, "libero_goal": 300, "libero_10": 520, "libero_90": 400}
+SIMVLA_MAX = {"libero_spatial": 800, "libero_object": 800, "libero_goal": 800, "libero_10": 900, "libero_90": 900}
 
 
 @pytest.mark.parametrize(
@@ -48,6 +54,8 @@ OPENPI_MAX = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "
         (["--model", "fast_wam", "--sigma-shift", "1", "--libero-plus"], ("libero_plus", 42, 10, 1, 30, None, None)),
         (["--model", "pi05", "--preset", "openpi"], ("pi05_libero", 7, 5, 50, 10, OPENPI_MAX, None)),
         (["--model", "vla0", "--preset", "vla0"], ("vla0_ref", 7, 1, 50, 10, OPENPI_MAX, 5)),
+        (["--model", "smolvla", "--preset", "lerobot"], ("smolvla_ref", 1000, 1, 50, 10, LEROBOT_MAX, None)),
+        (["--model", "simvla", "--preset", "simvla"], ("simvla_libero", 7, 5, 50, 10, SIMVLA_MAX, None)),
         (["--model", "vla0", "--sim-env", "e", "--seed", "3", "--replan-steps", "2", "--num-trials", "4",
           "--num-steps-wait", "6", "--max-steps", f"{L}=12", "--episodes-per-env", "2"],
          ("e", 3, 2, 4, 6, {L: 12}, 2)),
@@ -58,7 +66,7 @@ def test_main_resolves_the_protocol(script, monkeypatch, tmp_path, argv, expecte
     episodes per env (what reaches `evaluate`)."""
     seen = {}
     for name in ("load_fast_wam", "load_fast_wam_trained", "load_image_wam", "load_image_wam_trained", "load_pi05",
-                 "load_vla0"):  # fmt: skip
+                 "load_vla0", "load_smolvla", "load_simvla"):  # fmt: skip
         monkeypatch.setattr(script, name, lambda *a: (None, None, {}))
     monkeypatch.setattr(script, "libero_plus_tasks", lambda: {(L, 0): "Light"})
     monkeypatch.setattr(script, "evaluate", lambda p, q, params, args, tasks, cats: seen.update(vars(args)) or {})

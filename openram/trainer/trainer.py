@@ -6,13 +6,15 @@ parameters are kept as fp32 master weights sharded over the ranks, forward and b
 gradients are averaged in it and applied in fp32 by AdamW. Frozen parameters are not sharded; they keep the compute
 dtype. Trainable parameters the policy's `to_dtype` keeps in float32 are replicated, computed and reduced in float32
 (π0.5: openpi's float32 set). Options for the JAX recipes (openpi): masters from the unrounded float32 weights,
-float32 gradient reduction, EMA, the policy's own input dtypes.
+float32 gradient reduction, EMA, the policy's own input dtypes. Lightning's bf16-mixed (LeWM): float32 weights with
+forward and backward under `torch.autocast` (`autocast_dtype`).
 """
 
 from __future__ import annotations
 
 import dataclasses
 import functools
+import gc
 import itertools
 import json
 import math
@@ -52,8 +54,14 @@ class TrainingArguments:
     hf_warmup: bool = False  # instead transformers' warmup: from lr 0 (the first update) over ceil(...) steps,
     min_lr_ratio: float = 0.0  # then cosine from lr down to min_lr_ratio * lr
     warmup_start: float | None = None  # first warmup LR factor instead (optax's warmup: 1 / (warmup + 1))
+    lerobot_schedule: tuple[int, int] | None = None  # (warmup, decay) steps: LeRobot's CosineDecayWithWarmup instead
+    # (linear from 1 / (warmup + 1), then cosine over the absolute step down to min_lr_ratio at `decay`, then flat)
+    lr_delays: dict[str, int] = dataclasses.field(default_factory=dict)  # parameter name (prefix) -> steps its LR
+    # stays 0 at the start (SimVLA's `freeze_steps`); AdamW's moments still update
     max_grad_norm: float = 1.0  # math.inf: no clipping (the norm is still logged)
     deepspeed_clipping: bool = False  # DeepSpeed ZeRO-1/2's norm and scale (`clip_grad_norm_deepspeed`)
+    torch_clipping: bool = False  # `torch.nn.utils.clip_grad_norm_`'s arithmetic over the full gradients in parameter
+    # order (a plain / DDP reference: per-tensor norms in each gradient's dtype, bf16 ones rounded)
     param_dtype: str = "bfloat16"  # compute dtype
     reduce_dtype: str | None = None  # dtype gradients are reduced across ranks in (None: param_dtype)
     round_master_weights: bool = True  # fp32 masters from the param_dtype-rounded weights (DeepSpeed); False: from the
@@ -64,6 +72,8 @@ class TrainingArguments:
     cast_forward_inputs: bool = (
         True  # FSDP2 casts float model inputs to param_dtype; False: the policy gets them as is
     )
+    autocast_dtype: str | None = None  # forward under torch.autocast in this dtype (Lightning's "bf16-mixed" with
+    # param_dtype float32: LeWM)
     ema_decay: float | None = None  # EMA of the fp32 weights after every update (JAX / openpi); exported instead
     seed: int = 42
     seed_per_rank: bool = (
@@ -89,6 +99,19 @@ def lr_multiplier(
         return start + (1 - start) * step / warmup
     progress = (step - warmup) / max(total - warmup, 1)
     return min_ratio + (1 - min_ratio) * (1 + math.cos(math.pi * progress)) / 2
+
+
+def lerobot_lr_multiplier(step: int, *, warmup: int, decay: int, min_ratio: float) -> float:
+    """Copied from lerobot v0.4.0 optim/schedulers.py CosineDecayWithWarmupSchedulerConfig.build lr_lambda (Apache-2.0),
+    with alpha = decay_lr / peak_lr = `min_ratio`."""
+    if step < warmup:
+        if step <= 0:
+            return 1 / (warmup + 1)
+        frac = 1 - step / warmup
+        return (1 / (warmup + 1) - 1) * frac + 1
+    step = min(step, decay)
+    cosine_decay = 0.5 * (1 + math.cos(math.pi * step / decay))
+    return (1 - min_ratio) * cosine_decay + min_ratio
 
 
 def shard(
@@ -151,15 +174,27 @@ def clip_grad_norm(
     params: list[torch.nn.Parameter], replicated: list[torch.nn.Parameter], max_norm: float
 ) -> torch.Tensor:
     """`torch.nn.utils.clip_grad_norm_` over sharded and replicated parameters (it cannot stack their norms)."""
-    plain = [p.grad for p in replicated if p.grad is not None]
+    plain = [p for p in replicated if p.grad is not None]
     if not plain:
         return torch.nn.utils.clip_grad_norm_(params, max_norm)
-    sharded = [p.grad for p in params if isinstance(p, DTensor) and p.grad is not None]
-    norm = torch.nn.utils.get_total_norm(sharded)
+    sharded = [p for p in params if isinstance(p, DTensor) and p.grad is not None]
+    norm = torch.nn.utils.get_total_norm([g for p in sharded if (g := p.grad) is not None])
     norm = norm.full_tensor() if isinstance(norm, DTensor) else norm
-    total = torch.linalg.vector_norm(torch.stack([norm, torch.nn.utils.get_total_norm(plain).to(norm.device)]))
-    for grads in (sharded, plain):
-        torch.nn.utils.clip_grads_with_norm_(grads, max_norm, total)
+    plain_norm = torch.nn.utils.get_total_norm([g for p in plain if (g := p.grad) is not None]).to(norm.device)
+    total = torch.linalg.vector_norm(torch.stack([norm, plain_norm]))
+    for group in (sharded, plain):  # (`clip_grads_with_norm_` takes the parameters: it scales their `.grad`)
+        torch.nn.utils.clip_grads_with_norm_(group, max_norm, total)
+    return total
+
+
+def clip_grad_norm_torch(params: list[torch.nn.Parameter], max_norm: float) -> torch.Tensor:
+    """`torch.nn.utils.clip_grad_norm_`'s arithmetic on the full (reduced) gradients in parameter order, as a DDP
+    reference computes it: sharded gradients are gathered for the norm, then each rank scales its shards."""
+    grads = [p.grad for p in params if p.grad is not None]
+    total = torch.nn.utils.get_total_norm([g.full_tensor() if isinstance(g, DTensor) else g for g in grads])
+    coef = torch.clamp(max_norm / (total + 1e-6), max=1.0)  # torch's _clip_grads_with_norm_
+    for g in grads:
+        (g.to_local() if isinstance(g, DTensor) else g).mul_(coef)
     return total
 
 
@@ -228,6 +263,7 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
     warmup = math.ceil(total * args.warmup_ratio) if args.hf_warmup else min(int(total * args.warmup_ratio), total - 1)
 
     reduce_dtype = getattr(torch, args.reduce_dtype) if args.reduce_dtype else None
+    autocast = getattr(torch, args.autocast_dtype) if args.autocast_dtype else None
     params = shard(
         policy, dtype, device, reduce_dtype, args.round_master_weights, args.cast_forward_inputs, args.master_weights
     )
@@ -239,11 +275,21 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
     lr_of = {
         p: next((lr for m, lr in args.lr_groups.items() if names[p].startswith(m + ".")), args.lr) for p in params
     }
-    groups = []  # per lr, in the order of `lr_groups` then the rest; foreach kernels cannot mix sharded and replicated
+    matches = lambda n, m: n == m or n.startswith(m + ".")  # noqa: E731
+    if unmatched := [m for m in args.lr_delays if not any(matches(names[p], m) for p in params)]:
+        raise ValueError(f"lr_delays {unmatched} match no trainable parameter")
+    delay_of = {p: max([d for m, d in args.lr_delays.items() if matches(names[p], m)], default=0) for p in params}
+    groups, delays = (
+        [],
+        [],
+    )  # per lr (`lr_groups`' order, then the rest) and delay; foreach kernels cannot mix sharded and
+    # replicated parameters
     for lr in dict.fromkeys([*args.lr_groups.values(), args.lr]):
-        for kind in (True, False):
-            g = [p for p in params if lr_of[p] == lr and isinstance(p, DTensor) == kind]
-            groups += [{"params": g, "lr": lr}] if g else []
+        for delay in sorted(set(delay_of.values())):
+            for kind in (True, False):
+                g = [p for p in params if lr_of[p] == lr and delay_of[p] == delay and isinstance(p, DTensor) == kind]
+                groups += [{"params": g, "lr": lr}] if g else []
+                delays += [delay] if g else []
     base_lrs = [g["lr"] for g in groups]
     optimizer = torch.optim.AdamW(groups, lr=args.lr, betas=args.betas, weight_decay=args.weight_decay)
     # EMA of the fp32 weights (sharded like them), from the initial weights, updated after every optimizer step
@@ -283,26 +329,36 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
         # first step): distinct per rank and pass; a mid-epoch resume draws afresh until the next epoch. Without
         # workers the processor uses this process's RNG, which checkpoints restore.
         worker_seeds.manual_seed(hash((args.seed, rank, step)))
+        # The workers fork below: a CUDA tensor in an unreachable cycle they inherit would be freed by their garbage
+        # collector, an illegal CUDA call in a forked process (the worker aborts; LeWM, the second epoch onwards).
+        gc.collect()
         t_data = time.perf_counter()
         for batch in loader:
             data_s += time.perf_counter() - t_data
-            mult = lr_multiplier(
-                step, warmup=warmup, total=total, min_ratio=args.min_lr_ratio, from_zero=args.hf_warmup,
-                start=args.warmup_start,
-            )  # fmt: skip
+            if args.lerobot_schedule is not None:
+                w, d = args.lerobot_schedule
+                mult = lerobot_lr_multiplier(step, warmup=w, decay=d, min_ratio=args.min_lr_ratio)
+            else:
+                mult = lr_multiplier(
+                    step, warmup=warmup, total=total, min_ratio=args.min_lr_ratio, from_zero=args.hf_warmup,
+                    start=args.warmup_start,
+                )  # fmt: skip
             lr = args.lr * mult
-            for group, base_lr in zip(optimizer.param_groups, base_lrs, strict=True):
-                group["lr"] = base_lr * mult
+            for group, base_lr, delay in zip(optimizer.param_groups, base_lrs, delays, strict=True):
+                group["lr"] = base_lr * mult if step >= delay else 0.0
             losses = 0.0  # mean over micro-batches of [loss, *loss_dict], for logging
             for i, values in enumerate(zip(*(v.chunk(args.micro_batches) for v in batch.values()), strict=True)):
                 last = i == args.micro_batches - 1  # reduce-scatter and reshard once per step
                 sharded.set_requires_gradient_sync(last)
                 sharded.set_reshard_after_backward(last, recurse=False)  # `_fsdp_modules` units: after each pass
-                output = policy(**{k: v.to(device, non_blocking=True) for k, v in zip(batch, values, strict=True)})
-                (output.loss / args.micro_batches).backward()
+                with torch.autocast(device.type, dtype=autocast or dtype, enabled=autocast is not None):
+                    output = policy(**{k: v.to(device, non_blocking=True) for k, v in zip(batch, values, strict=True)})
+                    (output.loss / args.micro_batches).backward()
                 losses += torch.stack([output.loss.detach(), *output.loss_dict.values()]) / args.micro_batches
             reduce_replicated(replicated)
-            if args.deepspeed_clipping:
+            if args.torch_clipping:
+                grad_norm = clip_grad_norm_torch(params, args.max_grad_norm)
+            elif args.deepspeed_clipping:
                 grad_norm = clip_grad_norm_deepspeed([g["params"] for g in optimizer.param_groups], args.max_grad_norm)
             else:
                 grad_norm = clip_grad_norm(params, replicated, args.max_grad_norm)
@@ -350,7 +406,10 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
                     if ema is not None:
                         for p in params:
                             p.copy_(ema[names[p]])
-                    export_policy(out / "policy" / f"step_{step:06d}", policy, processor, dtype)
+                    # the compute dtypes: float32 masters cast to `dtype`, but the float32-kept (replicated) ones;
+                    # without masters the weights already have them (bf16, or float32 where the policy keeps them)
+                    export_policy(out / "policy" / f"step_{step:06d}", policy, processor,
+                                  dtype if args.master_weights else None, frozenset(names[p] for p in replicated))  # fmt: skip
                     if trained is not None:
                         for p, w in zip(params, trained, strict=True):
                             p.copy_(w)

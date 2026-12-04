@@ -42,7 +42,7 @@ class PreTrainedPolicy(nn.Module):
     _keep_in_fp32_modules: ClassVar[tuple[str, ...]] = ()
     # Module classes (names) the trainer wraps as FSDP units of their own (e.g. decoder layers: the trainer then
     # gathers one layer's weights at a time instead of the whole policy). All their parameters must be trainable.
-    _fsdp_modules: ClassVar[tuple[str, ...]] = ()
+    _fsdp_modules: tuple[str, ...] = ()  # (an instance may narrow it, e.g. by its config)
 
     def __init__(self, config: PolicyConfig):
         super().__init__()

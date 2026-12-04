@@ -7,7 +7,9 @@ Paths: `model/...` = `starVLA/model/...`, `training/...` = `starVLA/training/...
 Goal (user, 2026-11-27): `openram/models/starvla/` **fully supersedes** the StarVLA repo. Every StarVLA framework is
 a preset of our config; backbone, feature reading and action head are independent config axes and combine freely; every
 released checkpoint loads through a converter. A framework counts as supported only after the usual parity chain:
-eval per-bit (released ckpt, closed loop) → training per-bit → full training reproduces the reported number.
+eval per-bit (released ckpt, closed loop) → training per-bit → full training reproduces the reported number. The full
+training (P) is run once, for Qwen3-VL-OFT; every other framework of Tiers 1 and 2 stops at E + T (T alone without a
+released checkpoint; decided 2026-11-30: the trainer is shared, so P would mostly re-test it at many GPU-days each).
 
 ## License (read first)
 - StarVLA code: MIT plus a nonstandard clause ("keep at least the two latest upstream StarVLA commits as separate",
@@ -61,7 +63,7 @@ Axes (from the inventory; per-head details are specified when each tier is imple
 
 ## Acceptance table (the "fully superseded" checklist)
 Status columns: E = eval per-bit, T = training per-bit, P = performance reproduced. "–" = no released checkpoint
-(T + reported/original-paper number only).
+(T + reported/original-paper number only). Tiers 1-2: P only for Qwen3-VL-OFT, E + T for the rest.
 
 ### Tier 1 – core (Qwen VLM × the four heads)
 | StarVLA framework | Our preset | Released checkpoint (LIBERO 4-in-1 unless noted) | Reported | E | T | P |
@@ -149,6 +151,22 @@ Wan); to recover per checkpoint before the training parity run.
   - Normalization runs in float64 (the parquet's float32 actions as float64; the statistics are `torch.tensor` float32
     upcast) and numpy casts float64 → float16 once: float32 arithmetic plus torch's cast (through float32) rounds
     ~1 in 2,000 targets differently (the processor now does it their way).
+  - The Qwen2.5-VL releases trained at 2318d9d, whose data differ (found 2026-12-04):
+    - `get_vla_dataset(delete_pause_frame=True)` by default keeps only the frames that move: a delta position above
+      5e-4 (compared in float64) or a gripper change from the episode's previous frame. That is 272,104 of 273,465
+      frames (66,605 / 51,851 / 52,791 / 100,857) = `num_transitions` in every Tier-1 release's
+      `dataset_statistics.json`. The five are byte-identical; the WM4A runs, on later code, have 273,465.
+    - Its reader, called with one timestamp, stops at the first decoded frame: the keyframe at or before it. Every AV1
+      original has its keyframes at exactly the even frames, so the images of frame t are those of frame 2·⌊t/2⌋.
+    - Actions past the episode end are zeros before normalization ("HACK for realdata"), not the last step.
+    - A failing item retries with index + 1, but none fails: episode 82's wrist rows 104 and 105 read as frame 104,
+      which the converter now stores (row 105 stays black, both stay listed for f18fbc2).
+    - Ours: `LiberoIpecMixture(delete_pause_frames=True, keyframe_images=True)` and
+      `StarVLAConfig(action_padding="zero")`.
+  - The Qwen3-VL releases' code (f18fbc2 / 4924ce3) deletes no pause frames, yet their statistics also count 272,104.
+    Its fixed step cache `steps_data_index.pkl` was probably written by older code on the authors' machine. A
+    Qwen3-VL-OFT run with `delete_pause_frames=True` (recipes/starvla_libero.py) tests this (the user's call,
+    2026-12-04).
 
 ## Eval protocol (LIBERO, `examples/simBenchmarks/LIBERO/eval_files`)
 - Websocket + msgpack server; unseeded unless `--seed` (the launcher passes none).
@@ -254,6 +272,11 @@ Wan); to recover per checkpoint before the training parity run.
    identical in suite, episode, frame, the 256x256 frames, the 224 training resize, the float16 targets and the task;
    **all 546,930 frames of the 3,386 episode videos identical** to their reader's (the two unreadable wrist rows
    unreadable on both sides).
+   Qwen2.5-VL, at 2318d9d (<host>, 2026-12-04, **DATA_PARITY_PASS**): the same checks against the Qwen2.5-VL-OFT
+   run's `vla_data`, ours with `delete_pause_frames`, `keyframe_images` and zero padding. The mixture is 403,428 long
+   with suites 66,605 / 51,851 / 52,791 / 100,857. Every rank's 100,928 items are identical, and so are the 2,272
+   sampled items, including the float16 targets. All 546,930 frames read as their training reads them (one timestamp
+   per call) are identical, episode 82's wrist rows 104-105 included.
 
 5. **Multi-GPU training gate, 4 GPUs** (`scripts/parity/starvla_train_multi.{sh,py}`, <host>, 2026-11-27,
    **GATE_PASS**): the reference's step on 4 processes (accelerate + DeepSpeed ZeRO-2, the cut 4-layer VLM, batch 4 per

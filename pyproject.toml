@@ -16,6 +16,9 @@ dependencies = [
     "tokenizers>=0.21",
     "pillow>=13.0.0",  # ReconVLA processor (its reference preprocessing is PIL)
     "opencv-python-headless>=4.11",  # StarVLA processor (its LIBERO client resizes with cv2 INTER_AREA; parity: 4.11.0.86)
+    "scipy>=1.15",  # QwenFast: the FAST action tokenizer's DCT (as the reference's scipy.fft)
+    "h5py>=3.11",  # LeWM datasets (HDF5, pixels compressed with an hdf5plugin filter)
+    "hdf5plugin>=5.0",
 ]
 
 [project.optional-dependencies]

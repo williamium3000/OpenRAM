@@ -4,8 +4,8 @@ Configs are frozen, typed dataclasses, so unknown keys, missing fields and wrong
 when loading (P1). Declare subclasses with `@dataclasses.dataclass(kw_only=True, frozen=True)` and set
 `model_type`; override fields with `dataclasses.replace` (which re-runs `validate`).
 
-Field types: bool / int / float / str, Literal, `X | None`, `tuple[X, ...]`, `list[X]`, `dict[str, X]`,
-nested frozen dataclasses, Any.
+Field types: bool / int / float / str, Literal, `X | None`, unions of dataclasses (the one that loads strictly),
+`tuple[X, ...]`, `list[X]`, `dict[str, X]`, nested frozen dataclasses, Any.
 """
 
 from __future__ import annotations
@@ -40,9 +40,18 @@ def _convert(tp: Any, value: Any, path: str) -> Any:
     origin, args = typing.get_origin(tp), typing.get_args(tp)
     if tp is Any:
         return value
-    if origin is types.UnionType or origin is typing.Union:  # only `X | None`
-        (inner,) = (a for a in args if a is not type(None))
-        return None if value is None else _convert(inner, value, path)
+    if origin is types.UnionType or origin is typing.Union:  # `X | None`, or dataclasses `A | B` (one must match)
+        if value is None and type(None) in args:
+            return None
+        matches, errors = [], []
+        for inner in (a for a in args if a is not type(None)):
+            try:
+                matches.append(_convert(inner, value, path))
+            except ValueError as e:
+                errors.append(str(e))
+        if len(matches) != 1:
+            raise ValueError(f"{path}: matches {len(matches)} of {args}, not exactly one ({'; '.join(errors)})")
+        return matches[0]
     if origin is Literal:
         if not any(value == a and type(value) is type(a) for a in args):
             raise ValueError(f"{path}: {value!r} is not one of {args}")

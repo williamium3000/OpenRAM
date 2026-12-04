@@ -13,6 +13,11 @@ four suites (openram/data/libero_ipec.py: drawn per item from (epoch, index), no
 copies (their in-loop eval every 100 steps also takes a batch it does not train on; not reproduced: training is
 bit-equal over the first steps, the full run is compared on performance). The head is initialized under seed 42 on
 every rank (the reference's is drawn before its seeding).
+
+`delete_pause_frames=True`: an experiment, not the reference's code. The release's code (f18fbc2) trains on every
+frame (273,465), yet its `dataset_statistics.json` counts 272,104 transitions, the frames 2318d9d's pause-frame
+deletion keeps: its fixed step cache was probably written by older code. This run tests whether training on those
+frames reproduces the release better (docs/models/starvla.md, Data).
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ def recipe(
     output_dir: str,
     data_dir: str = "~/openram/data/lerobot/IPEC-COMMUNITY",
     base_vlm: str = "~/openram/models/Qwen/Qwen3-VL-4B-Instruct",
+    delete_pause_frames: bool = False,
     **overrides,
 ):
     if GLOBAL_BATCH % (dist.get_world_size() * PASS):
@@ -42,7 +48,8 @@ def recipe(
     per_gpu = GLOBAL_BATCH // dist.get_world_size()
     config = StarVLAConfig()
     base = Path(base_vlm).expanduser()
-    dataset = LiberoIpecMixture(str(Path(data_dir).expanduser()), config.data_requirements())
+    data = str(Path(data_dir).expanduser())
+    dataset = LiberoIpecMixture(data, config.data_requirements(), delete_pause_frames=delete_pause_frames)
     processor = StarVLAProcessor(config, tokenizer_file=base / "tokenizer.json")
     torch.manual_seed(42)  # the same head on every rank
     policy = init_policy(base, config).train()

@@ -33,7 +33,7 @@ def test_evaluate_passes_each_models_settings(monkeypatch, tmp_path, model, conf
     monkeypatch.setattr(eval_libero.libero, "evaluate", lambda *a, **kw: seen.update(kw) or {})
     monkeypatch.setenv("OPENRAM_ROOT", str(tmp_path))
     args = argparse.Namespace(model=model, num_trials=50, seed=42, replan_steps=10, num_workers=1, sim_env="x",
-                              run_dir=tmp_path, num_steps_wait=30, max_steps=None, episodes_per_env=None)  # fmt: skip
+                              run_dir=tmp_path, num_steps_wait=30, max_steps=None, episodes_per_env=None, preset=None)  # fmt: skip
     eval_libero.evaluate(Stub(config), None, {}, args, [("libero_goal", 0)], None)
     assert seen["image_size"] == size and seen["raw_actions"] is raw and seen["num_steps_wait"] == 30
     assert seen["noise_per_episode"] is (model == "pi05")

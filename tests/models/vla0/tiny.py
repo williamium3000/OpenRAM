@@ -11,7 +11,8 @@ import torch
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, pre_tokenizers
 from tokenizers.models import BPE
 
-from openram.models.vla0.configuration_vla0 import TextConfig, TokenIds, VisionConfig, VLA0Config
+from openram.models.backbone.qwen2_5_vl import Qwen2_5VLTextConfig, Qwen2_5VLVisionConfig
+from openram.models.vla0.configuration_vla0 import TokenIds, VLA0Config
 
 # Qwen2's pre-tokenizer split (digits one by one, a space before a letter run kept with it)
 PRETOKENIZE_REGEX = r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
@@ -44,7 +45,7 @@ def tiny_config(tokenizer_file: Path, **kw) -> VLA0Config:
         return i
 
     config = VLA0Config(
-        text=TextConfig(
+        text=Qwen2_5VLTextConfig(
             vocab_size=tok.get_vocab_size() + 2,
             hidden_size=32,
             intermediate_size=64,
@@ -53,7 +54,7 @@ def tiny_config(tokenizer_file: Path, **kw) -> VLA0Config:
             num_kv_heads=2,
             mrope_section=(2, 1, 1),
         ),
-        vision=VisionConfig(
+        vision=Qwen2_5VLVisionConfig(
             depth=2,
             hidden_size=16,
             intermediate_size=32,

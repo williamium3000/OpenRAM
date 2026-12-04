@@ -222,7 +222,8 @@ def run_ref(args) -> dict:
 
 def run_ours(args) -> dict:
     from openram.envs.libero import env_action
-    from scripts.eval_libero import SIM_ENVS, evaluate, load_fast_wam, load_image_wam
+    from openram.eval import libero
+    from scripts.eval_libero import SEED, SIM_ENVS, evaluate, load_fast_wam, load_image_wam
 
     sim_env = SIM_ENVS["image_wam" if args.model == "image_wam" else "fast_wam"]
     args.sim_env = args.sim_env or sim_env + ("_plus" if args.libero_plus else "")
@@ -250,8 +251,15 @@ def run_ours(args) -> dict:
 
     run_dir = Path(args.out).with_suffix("")
     categories = plus_categories(args) if args.libero_plus else None
+    defaults = {"seed": SEED, "num_steps_wait": libero.NUM_STEPS_WAIT, "max_steps": None, "episodes_per_env": None,
+                "preset": None}  # what scripts/eval_libero.py's `main` sets without a preset  # fmt: skip
     evaluate(
-        policy, Logged(), params, argparse.Namespace(**vars(args) | {"run_dir": run_dir}), tasks(args), categories
+        policy,
+        Logged(),
+        params,
+        argparse.Namespace(**defaults | vars(args) | {"run_dir": run_dir}),
+        tasks(args),
+        categories,
     )
     for line in (run_dir / "metrics.jsonl").read_text().splitlines():
         e = json.loads(line)
