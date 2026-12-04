@@ -138,6 +138,9 @@ Every comparison is `torch.equal` / `np.array_equal` unless stated. Drivers: `sc
    `train_split` = `spt.data.random_split` (seed 3072) index for index; the four action statistics = torch's / sklearn
    `StandardScaler`'s exactly (and the converted config's); pixels [4, 3, 224, 224] and action blocks [4, 10] of 64
    windows (first, second, last, 61 random): **64 / 64 identical**.
+   TwoRoom, Reacher, Cube (`lewm_data.py <ckpt> <name>`, each with its le-wm data config's keys, 2026-12-04): the same
+   checks, **all identical** (730,809 / 1,820,000 / 1,820,000 windows; subsets; statistics; 64 / 64 windows, Cube's
+   action blocks 5 x 5 = 25 wide).
 2. **Network, CEM, eval loop** (`lewm_infer.sh`, released `lewm-pusht`, <host> GPU 2, 2026-11-30).
    - The reference's own eval (`runs/lewm_infer/ref_a`): **96.0 %** (48 / 50), = the paper's 96.0.
    - *Open loop on its recorded plans* (`lewm.py infer`; 2 plans x 50 envs; in the reference env and again in the
@@ -187,6 +190,12 @@ Every comparison is `torch.equal` / `np.array_equal` unless stated. Drivers: `sc
    batches has 194 / 297 gradients equal at step 1 (max relative L2 difference 1.4e-3) and losses apart from step 6;
    ours vs the reference looks the same (193 / 297 at step 1, losses apart from step 4): nondeterministic CUDA kernels
    in the backward, as for VLA-0, not a port difference.
+   TwoRoom, Reacher, Cube (`lewm_train.sh ... 6 1 <tworoom | dmc | ogb>`, <host>, 2026-12-04; our side from each
+   env's converted release config): **all 6 steps bit-identical** in each env (batches, losses, 297 / 297 gradients,
+   303 / 303 parameters and buffers after every step), the reference vs itself too. The batch hash is taken on the
+   action as the model consumes it (le-wm's `nan_to_num`: episode-end padding is NaN in these datasets, 0 in ours).
+   The LR differs by one float64 ulp at 1-2 of the 6 steps (e.g. 2.9194239003503312e-08 vs ...331e-08): the warmup's
+   arithmetic order (see "Training recipe"); AdamW applies it to float32 weights, which come out identical.
 
 ## Training recipe (`recipes/lewm.py`, `run/lewm_pusht.sh`)
 - le-wm's own recipe on one GPU: batch 128, AdamW 5e-5 / 1e-3, clip 1.0, warmup 1% from 0 then cosine to 0, bf16

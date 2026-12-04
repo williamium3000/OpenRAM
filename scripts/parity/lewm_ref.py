@@ -168,8 +168,9 @@ def train(data: str, steps: str, run_dir: str) -> None:
                 torch.cuda.set_rng_state(first["steps"][0]["cuda_rng"])
             rec["init"] = {k: cpu(v) for k, v in self.model.state_dict().items()}
         opt = self.optimizers()
-        step = {"cuda_rng": torch.cuda.get_rng_state(), "pixels": sha(batch["pixels"]), "action": sha(batch["action"]),
-                "lr": opt.param_groups[0]["lr"]}  # fmt: skip
+        # the action as the model consumes it: lejepa_forward's nan_to_num (episode-end padding is NaN in the data)
+        step = {"cuda_rng": torch.cuda.get_rng_state(), "pixels": sha(batch["pixels"]),
+                "action": sha(torch.nan_to_num(batch["action"], 0.0)), "lr": opt.param_groups[0]["lr"]}  # fmt: skip
         self._rec_step = step
         state = training_step(self, batch, batch_idx)
         step |= {k: cpu(state[k]) for k in ("loss", "pred_loss", "sigreg_loss")}

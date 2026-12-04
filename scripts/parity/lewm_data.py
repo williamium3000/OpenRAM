@@ -1,10 +1,11 @@
 """LeWM data parity (CPU, in envs/lewm_ref with PYTHONPATH=~/openram/repo): our reader + processor vs le-wm's
-training data path (stable-worldmodel 0.0.6 `HDF5Dataset` + le-wm's `get_img_preprocessor` / `get_column_normalizer`
+training data path, per env (stable-worldmodel 0.0.6 `HDF5Dataset` + le-wm's `get_img_preprocessor` / `get_column_normalizer`
 transforms) and its planning normalizer (sklearn `StandardScaler`), all exact:
 - the number of windows and the training subset (`spt.data.random_split`, seed 3072);
 - the four action statistics;
-- pixels [4, 3, 224, 224] and action blocks [4, 10] of windows at fixed and random indices (episode starts / ends).
+- pixels [4, 3, 224, 224] and action blocks [4, 5 x action dim] of windows at fixed and random indices (episode starts / ends).
   STABLEWM_HOME=~/openram/data/lewm python scripts/parity/lewm_data.py <model_dir> [name=pusht_expert_train] [n=64]
+(name: a key of KEYS; model_dir: the env's converted checkpoint, for its statistics)
 """
 
 import json
@@ -22,10 +23,17 @@ from utils import get_column_normalizer, get_img_preprocessor  # le-wm's utils.p
 from openram.data.lewm import LeWMDataset, action_stats, train_split
 from openram.models.lewm import LeWMConfig, LeWMProcessor
 
+KEYS = {  # le-wm config/train/data/*.yaml keys_to_load (pusht, tworoom, dmc, ogb)
+    "pusht_expert_train": ["pixels", "action", "proprio", "state"],
+    "tworoom": ["pixels", "action", "proprio"],
+    "reacher": ["pixels", "action", "observation"],
+    "ogbench/cube_single_expert": ["pixels", "action", "observation"],
+}
+
 
 def main(model_dir: str, name: str = "pusht_expert_train", n: str = "64") -> None:
     config = LeWMConfig.from_pretrained(model_dir)
-    keys = ["pixels", "action", "proprio", "state"]
+    keys = KEYS[name]
     ref = swm.data.HDF5Dataset(name, num_steps=4, frameskip=5, keys_to_load=keys, keys_to_cache=keys[1:])
     transforms = [get_img_preprocessor(source="pixels", target="pixels", img_size=224)]
     transforms += [get_column_normalizer(ref, col, col) for col in keys[1:]]
