@@ -148,7 +148,7 @@ def test_raw_actions_are_sent_unchanged(monkeypatch):
 
 def test_lerobot_protocol(monkeypatch):
     """LeRobot v0.4.0's LiberoEnv: one reset on construction, then per episode seed + trial, init state 0 *before* the
-    reset (so unused), float32 actions, success also from check_success()."""
+    reset (so unused), float32 actions, success also from check_success(), and an unseeded reset on success."""
 
     class LeRobotSim(FakeSim):
         def seed(self, seed):
@@ -175,4 +175,6 @@ def test_lerobot_protocol(monkeypatch):
     assert sim.calls == ["reset"]
     e.reset(trial=2)
     assert sim.calls == ["reset", ("seed", 1002), ("init", 0.0), "reset", [0, 0, 0, 0, 0, 0, -1]]
+    sim.calls.clear()
     assert e.step([[0.25] + [0.0] * 6] * 3)[1:] == (True, 2)
+    assert sim.calls[2:] == [("seed", None), ("init", 0.0), "reset", [0, 0, 0, 0, 0, 0, -1]]

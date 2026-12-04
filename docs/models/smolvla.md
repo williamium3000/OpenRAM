@@ -179,14 +179,24 @@ Instruct`'s (rounded to bf16; all 489 incl. `lm_head`): the VLM was frozen, and 
    (`deterministic_cudnn` in the harness). (b) The reference run on one task is not the reference run on the suite:
    lerobot's own eval of the whole suite vs of task 4 alone diverge at call 808 with identical actions (the simulator
    carries state across the suite's tasks), so only whole-suite runs are compared.
-7. **Closed loop, whole suites, after both fixes** (`runs/smolvla_clfull/<suite>`, <host>, from 2026-12-04, all four
-   suites, 10 trials per task): running.
+7. **Closed loop, whole suites, after both fixes** (`runs/smolvla_clfull/<suite>`, <host>, 2026-12-04, 10 trials per
+   task): libero_object and libero_goal **identical** (17,437 / 17,437 and 15,520 / 15,520 calls, 100 / 100 episodes,
+   84 % and 74 % both); libero_spatial FAILED at call 4,889, the first frame of task 4's second episode (the state
+   equal; 97 / 100 same outcome, 85 vs 82 %). Root cause: on termination (success) lerobot's `LiberoEnv.step` itself
+   calls `reset()`, unseeded, before the next episode's seeded reset; like the construction reset, this extra reset
+   moves the articulated fixtures' start. Fixed: `LiberoEnv(lerobot=True)` resets unseeded after a successful step.
+8. **Closed loop, whole suites, after the third fix** (ours rerun against run 7's reference recordings, `ours2.pt`):
+   libero_spatial **13,635 / 13,635 calls, 100 / 100 episodes, 85 % both**, libero_object **17,437 / 17,437, 100 /
+   100, 84 % both**, libero_goal **15,520 / 15,520, 100 / 100, 74 % both**, libero_10 **44,245 / 44,245, 100 /
+   100, 31 % both** (CLOSED_LOOP_PASS): the closed loop is identical on all four suites.
 
 **Reproduction** (`recipes/smolvla_libero.py`, `runs/smolvla_libero_r1`, 100,000 steps, batch 64, lerobot's LIBERO
 docs' setting; released-checkpoint protocol above, 10 trials per task): step 100,000 **73.75** (spatial / object /
-goal / 10 = 86 / 93 / 78 / 38). lerobot's own eval of the released checkpoint (run 5's reference side: the harness's
-noise, no MSAA): 83 / 83 / 73 / 34 = 68.25. The four fixture-scene tasks re-evaluated after the construction-reset fix
-(`eval/step_100000_fix_{spatial,10}`): the same successes (5 / 10, 9 / 10, 3 / 10, 2 / 10).
+goal / 10 = 86 / 93 / 78 / 38). lerobot's own eval of the released checkpoint (run 8's reference side: the harness's
+noise, no MSAA, deterministic cuDNN): 85 / 84 / 74 / 31 = 68.5 (run 5's, with cudnn benchmark: 83 / 83 / 73 / 34 =
+68.25). The four fixture-scene tasks re-evaluated after the construction-reset fix
+(`eval/step_100000_fix_{spatial,10}`): the same successes (5 / 10, 9 / 10, 3 / 10, 2 / 10). All four suites re-evaluated
+after the third fix (`eval/step_100000_v3`): running.
 
 ## Deviations from the reference
 - Eval noise: lerobot draws `torch.normal` on the global CUDA RNG (seeded once by `set_seed(1000)`, so it depends on the

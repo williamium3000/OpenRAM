@@ -109,12 +109,13 @@ class LiberoEnv:
         if lerobot:
             self.sim.reset()
 
-    def reset(self, trial: int) -> dict[str, Any]:
+    def reset(self, trial: int | None) -> dict[str, Any]:
         """Start episode `trial` from its init state, then let objects settle with `num_steps_wait` no-ops. With
-        `lerobot`, LeRobot v0.4.0's `LiberoEnv.reset` (batch size 1) instead: the env seeded with seed + trial, init
-        state 0 set *before* `reset`, which then samples new fixture placements: the init states go unused."""
+        `lerobot`, LeRobot v0.4.0's `LiberoEnv.reset` (batch size 1) instead: the env seeded with seed + trial (None:
+        unseeded, its reset on success), init state 0 set *before* `reset`, which then samples new fixture placements:
+        the init states go unused."""
         if self.lerobot:
-            self.sim.seed(self.seed + trial)
+            self.sim.seed(None if trial is None else self.seed + trial)
             self.sim.set_init_state(self.init_states[0])
             obs = self.sim.reset()
         else:
@@ -130,7 +131,8 @@ class LiberoEnv:
         so far in the episode (the episode is over on success or at `max_steps`). With `raw_actions`, `actions` are
         LIBERO env actions as lists of floats, sent unchanged (openpi's eval: its policy's float64 actions, gripper
         continuous, -1 open / +1 close); with `lerobot` as float32 arrays (its policies' dtype), done also on
-        `check_success()`."""
+        `check_success()`, and then an unseeded reset as LeRobot's `LiberoEnv.step` does: in scenes with articulated
+        fixtures it changes where the next episode starts."""
         done = False
         for a in actions if self.raw_actions else (a.tolist() for a in env_action(actions)):
             obs, _, done, _ = self.sim.step(np.asarray(a, dtype=np.float32) if self.lerobot else a)
@@ -138,7 +140,10 @@ class LiberoEnv:
             self.t += 1
             if done or self.t >= self.max_steps:
                 break
-        return canonical_obs(obs, self.image_size), bool(done), self.t
+        out = canonical_obs(obs, self.image_size), bool(done), self.t
+        if self.lerobot and done:
+            self.reset(None)
+        return out
 
     def close(self) -> None:
         self.sim.close()

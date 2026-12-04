@@ -21,7 +21,7 @@ trainer; R = trained from scratch with OpenRAM (success %, the reference's proto
 | LeWM | PushT (+ TwoRoom, Reacher, Cube: E) | ✓ | ✓ (PushT) | 96.0 vs 96.0 | `docs/models/lewm.md` |
 | VLA-0 | LIBERO | ✓ | ✓ | training | `docs/models/vla0.md` |
 | SimVLA | LIBERO | ✓ | ✓ | training | `docs/models/simvla.md` |
-| SmolVLA | LIBERO | ✓ (2 of 4 suites; rerun) | ✓ | 73.75 (released: 68.25, same harness) | `docs/models/smolvla.md` |
+| SmolVLA | LIBERO | ✓ | ✓ | 73.75 (released: 68.5, same harness) | `docs/models/smolvla.md` |
 
 ```bash
 uv sync --extra dev
