@@ -279,11 +279,8 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
     if unmatched := [m for m in args.lr_delays if not any(matches(names[p], m) for p in params)]:
         raise ValueError(f"lr_delays {unmatched} match no trainable parameter")
     delay_of = {p: max([d for m, d in args.lr_delays.items() if matches(names[p], m)], default=0) for p in params}
-    groups, delays = (
-        [],
-        [],
-    )  # per lr (`lr_groups`' order, then the rest) and delay; foreach kernels cannot mix sharded and
-    # replicated parameters
+    # per lr (`lr_groups`' order, then the rest) and delay; foreach kernels cannot mix sharded and replicated parameters
+    groups, delays = [], []
     for lr in dict.fromkeys([*args.lr_groups.values(), args.lr]):
         for delay in sorted(set(delay_of.values())):
             for kind in (True, False):
