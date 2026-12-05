@@ -1,5 +1,6 @@
 """SmolVLA on LIBERO (4 suites jointly): the released `HuggingFaceVLA/smolvla_libero` setup (docs/models/smolvla.md,
-"Training recipe"). Prepared, not yet run.
+"Training recipe"). Run: 100,000 steps x 64 on one GPU, 73.75 LIBERO
+average (89 / 93 / 76 / 37, 10 trials per task).
 
     torchrun --nproc-per-node 1 -m openram.trainer recipes/smolvla_libero.py output_dir=$HOME/openram/runs/<exp>
 
