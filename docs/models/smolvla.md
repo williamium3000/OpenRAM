@@ -196,7 +196,8 @@ goal / 10 = 86 / 93 / 78 / 38). lerobot's own eval of the released checkpoint (r
 noise, no MSAA, deterministic cuDNN): 85 / 84 / 74 / 31 = 68.5 (run 5's, with cudnn benchmark: 83 / 83 / 73 / 34 =
 68.25). The four fixture-scene tasks re-evaluated after the construction-reset fix
 (`eval/step_100000_fix_{spatial,10}`): the same successes (5 / 10, 9 / 10, 3 / 10, 2 / 10). All four suites re-evaluated
-after the third fix (`eval/step_100000_v3`): running.
+after the third fix (`eval/step_100000_v3`, the env side now identical to lerobot's): **73.75** again (89 / 93 / 76 /
+37), vs the released checkpoint's 68.5 under the same harness.
 
 ## Deviations from the reference
 - Eval noise: lerobot draws `torch.normal` on the global CUDA RNG (seeded once by `set_seed(1000)`, so it depends on the
