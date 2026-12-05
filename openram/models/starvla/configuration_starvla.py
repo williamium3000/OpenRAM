@@ -1,6 +1,7 @@
-"""StarVLA config (docs/models/starvla.md). Every StarVLA framework is a preset of these axes (backbone: Qwen3-VL or
-Qwen2.5-VL, head, ...); defaults are the released `StarVLA/Qwen3-VL-OFT-LIBERO-4in1` (framework QwenOFT) and its LIBERO eval. Re-implemented
-from the spec: StarVLA's code (MIT + an extra attribution clause) is not copied (P9)."""
+"""StarVLA config (docs/models/starvla.md). Every StarVLA framework is a preset of these axes (backbone: Qwen3-VL,
+Qwen2.5-VL or the Wan2.2 world model, head, ...); defaults are the released `StarVLA/Qwen3-VL-OFT-LIBERO-4in1`
+(framework QwenOFT) and its LIBERO eval. Re-implemented from the spec: StarVLA's code (MIT + an extra attribution
+clause) is not copied (P9)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,8 @@ from openram.configuration_utils import PolicyConfig
 from openram.data.requirements import DataRequirements
 from openram.models.backbone.qwen2_5_vl import Qwen2_5VLConfig
 from openram.models.backbone.qwen3_vl import Qwen3VLConfig
+from openram.models.backbone.wan.dit import WanDiTConfig
+from openram.models.backbone.wan.text_encoder import WanTextEncoderConfig
 
 # The checkpoint's dataset_statistics.json `franka.action` min / max / mask (IPEC LIBERO 4 suites): actions are
 # min_max-normalized to [-1, 1] where `mask`; the gripper (open = 1, closed = 0) is left as is.
@@ -18,6 +21,24 @@ LIBERO_ACTION_MIN = (-0.9375, -0.9375, -0.9375, -0.2582142949104309, -0.375, -0.
 LIBERO_ACTION_MAX = (0.9375, 0.9375, 0.9375, 0.3557142913341522, 0.375, 0.375, 1.0)
 LIBERO_ACTION_MASK = (True, True, True, True, True, True, False)
 COT_PROMPT = "Your task is {instruction}. To identify the key objects for your task. Locate their bounding boxes in [x1,y1,x2,y2] format."
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class WanWMConfig:
+    """WM4A's Wan2.2-TI2V-5B world model as StarVLA's `_Wan2_Interface` (36f7c19, diffusers 0.37.1) reads it: the
+    instruction through UMT5 (`text_len` tokens; padded positions kept as encoded, the released checkpoint predates
+    StarVLA's zero padding), the cameras stacked as video frames resized to `height` x `width` (PIL lanczos) and
+    VAE-encoded by sampling the posterior; the Wan VAE encodes the first 1 + 4k frames only, so of LIBERO's two views
+    the agentview alone. The DiT runs once with every token clean (timestep 0) in diffusers' arithmetic; the features
+    are the last block's output [B, tokens, hidden_dim]."""
+
+    dit: WanDiTConfig = dataclasses.field(default_factory=lambda: WanDiTConfig(diffusers=True))
+    text: WanTextEncoderConfig = dataclasses.field(default_factory=WanTextEncoderConfig)
+    vae_dim: int = 160
+    vae_dec_dim: int = 256
+    text_len: int = 512
+    height: int = 480
+    width: int = 832
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -104,7 +125,8 @@ class FASTHeadConfig:
 class StarVLAConfig(PolicyConfig):
     model_type: ClassVar[str] = "starvla"
 
-    backbone: Qwen3VLConfig | Qwen2_5VLConfig = dataclasses.field(default_factory=Qwen3VLConfig)
+    # WanWMConfig (WanOFT): the head reads the mean-pooled features through a linear map to `chunk` queries
+    backbone: Qwen3VLConfig | Qwen2_5VLConfig | WanWMConfig = dataclasses.field(default_factory=Qwen3VLConfig)
     head: Literal["oft", "gr00t", "pi", "fast"] = "oft"
     oft: OFTHeadConfig = dataclasses.field(default_factory=OFTHeadConfig)
     gr00t: GR00THeadConfig = dataclasses.field(default_factory=GR00THeadConfig)
@@ -136,8 +158,18 @@ class StarVLAConfig(PolicyConfig):
             raise ValueError("action_min / action_max / action_mask must have action_dim entries")
         if "{instruction}" not in self.cot_prompt:
             raise ValueError("cot_prompt must contain {instruction}")
+        if isinstance(self.backbone, WanWMConfig) and self.head != "oft":
+            raise ValueError("the Wan world model is implemented with the oft head only (WanOFT)")
+
+    @property
+    def width(self) -> int:
+        """The backbone's feature width (the heads' input)."""
+        b = self.backbone
+        return b.dit.hidden_dim if isinstance(b, WanWMConfig) else b.text.hidden_size
 
     def prompt(self, task: str) -> str:
+        if isinstance(self.backbone, WanWMConfig):  # (WanOFT reads the instruction as is)
+            return task
         if self.head == "oft":
             task += f" Please predict the next {self.chunk} robot actions: <action>{self.action_token * self.chunk}<action>."
         return self.cot_prompt.replace("{instruction}", task)

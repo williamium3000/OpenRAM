@@ -45,6 +45,25 @@ def test_decoding_is_causal(vae, video):
     torch.testing.assert_close(vae.decode(z[:, :, :2]), x[:, :, :5])
 
 
+@torch.no_grad()
+def test_sampling_draws_from_the_posterior(vae, video):
+    """`sample`: mean + exp(logvar / 2) * N(0, 1) from the generator (with logvar = 0 here: mean + noise)."""
+    v = video[:, :, :1]
+    a = vae.encode(v, sample=True, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(a, vae.encode(v, sample=True, generator=torch.Generator().manual_seed(0)))
+    assert not torch.equal(a, vae.encode(v))
+    unit = WanVAE(dim=4, dec_dim=4).eval()
+    unit.load_state_dict(vae.state_dict())
+    bias = unit.conv1.bias
+    assert bias is not None
+    unit.conv1.weight.data[48:], bias.data[48:] = 0, 0  # logvar = 0
+    mean = unit.encode(v, normalize=False)
+    noise = torch.randn(mean.shape, generator=torch.Generator().manual_seed(0))
+    torch.testing.assert_close(unit.encode(v, sample=True, generator=torch.Generator().manual_seed(0), normalize=False),
+                               mean + noise)  # fmt: skip
+    torch.testing.assert_close(vae.encode(v), (vae.encode(v, normalize=False) - vae.mean) * vae.inv_std)
+
+
 def test_rejects_frame_counts_the_chunking_would_drop(vae, video):
     with pytest.raises(ValueError, match="1 \\+ 4k"):
         vae.encode(video[:, :, :8])

@@ -7,7 +7,9 @@ that calls come in the reference's order). Both sides render with EGL without MS
   serve <dir> --port P       reference server (envs/starvla_ref), recording each call to <dir>/ref_calls/
   ours --out ours.pt ...     our eval, recording each call (sha1 of the two 224x224 inputs, prompt, normalized chunk)
   compare --ref <dir> --ours ours.pt   call by call (images, prompt, the float32 chunk) and episode by episode
-The reference side runs via scripts/parity/starvla_closed_loop.sh.
+The reference side runs via scripts/parity/starvla_closed_loop.sh. WanOFT: STARVLA_RUN=WM4A-Wan2d2-OFT-LIBERO-4in1
+STARVLA_REF=36f7c19, PYTHONPATH=~/openram/envs/diffusers_0.37.1 for the server, STARVLA_BASE=<Wan2.2-TI2V-5B-Diffusers>
+(an absolute path) for ours.
 """
 
 from __future__ import annotations
@@ -70,6 +72,11 @@ def serve(args: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     ckpt = next((RUN / "checkpoints").glob("steps_*_pytorch_model.pt"))
     vla = baseframework.from_pretrained(str(ckpt)).to(torch.bfloat16).to("cuda").eval()  # server_policy.py --use_bf16
+    if "diffusers" in sys.modules:  # WanOFT: 0.37.1, the run's (PYTHONPATH=envs/diffusers_0.37.1)
+        print(f"diffusers {sys.modules['diffusers'].__version__}", flush=True)
+    if args.no_offload:  # WM4A's `build_inputs` moves UMT5 and the VAE to the GPU and back to the CPU on every call:
+        for m in (vla.backbone.text_encoder, vla.backbone.vae):  # copies only (no arithmetic), ~15 s per call
+            m.to = lambda *a, _m=m, **k: _m
     # the flow heads draw noise from the global CUDA RNG, which the reference never seeds (a random seed per process):
     # seeded as ours (`device_noise`: the eval seed) for parity
     torch.cuda.manual_seed(args.seed)
@@ -159,6 +166,7 @@ if __name__ == "__main__":
     ap.add_argument("dir", nargs="?")
     ap.add_argument("--port", type=int, default=5694)
     ap.add_argument("--seed", type=int, default=7)  # = openram.eval.libero.OPENPI_SEED
+    ap.add_argument("--no-offload", action="store_true", help="serve: keep WM4A's UMT5 / VAE on the GPU")
     ap.add_argument("--out")
     ap.add_argument("--suites", nargs="+", default=["libero_spatial", "libero_object", "libero_goal", "libero_10"])
     ap.add_argument("--num-trials", type=int, default=2)

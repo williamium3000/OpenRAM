@@ -161,9 +161,11 @@ class WanTextEncoder(nn.Module):
 
 class WanTokenizer:
     """Tokenizes like FastWAM's `HuggingfaceTokenizer(seq_len=max_len, clean="whitespace")` with special tokens:
-    collapse whitespace, append `</s>`, truncate to `max_len` (keeping `</s>`), right-pad with `<pad>`."""
+    collapse whitespace, append `</s>`, truncate to `max_len` (keeping `</s>`), right-pad with `<pad>`. `clean=False`:
+    the text as given (transformers' `T5TokenizerFast(padding="max_length", truncation=True)`, as StarVLA's Wan)."""
 
-    def __init__(self, tokenizer_file, max_len):
+    def __init__(self, tokenizer_file, max_len, clean=True):
+        self.clean = clean
         self.tokenizer = Tokenizer.from_file(str(tokenizer_file))
         self.tokenizer.enable_truncation(max_len)
         self.tokenizer.enable_padding(length=max_len, pad_id=self.tokenizer.token_to_id("<pad>"), pad_token="<pad>")
@@ -172,5 +174,7 @@ class WanTokenizer:
         """-> ids [B, max_len] int64, mask [B, max_len] int64 (1 = token, 0 = padding)."""
         if isinstance(texts, str):
             texts = [texts]
-        encodings = self.tokenizer.encode_batch([" ".join(html.unescape(html.unescape(t)).split()) for t in texts])
+        if self.clean:
+            texts = [" ".join(html.unescape(html.unescape(t)).split()) for t in texts]
+        encodings = self.tokenizer.encode_batch(texts)
         return torch.tensor([e.ids for e in encodings]), torch.tensor([e.attention_mask for e in encodings])

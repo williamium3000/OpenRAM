@@ -64,3 +64,9 @@ def test_tokenizer_truncates_keeping_eos(tokenizer):
 def test_tokenizer_cleans_whitespace_and_html(tokenizer):
     ids, _ = tokenizer("  put\tthe\n\n bowl &amp;amp; ")
     assert ids.tolist() == [[3, 4, 5, 8, 1, 0]]
+
+
+def test_tokenizer_without_cleaning_keeps_the_text(tokenizer, tmp_path):
+    raw = WanTokenizer(tmp_path / "tokenizer.json", max_len=6, clean=False)
+    ids, _ = raw("put the bowl &amp;amp;")
+    assert ids.tolist() == [[3, 4, 5, 2, 1, 0]]  # (`&amp;amp;` unknown: not unescaped)

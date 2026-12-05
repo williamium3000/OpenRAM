@@ -83,7 +83,7 @@ Status columns: E = eval per-bit, T = training per-bit, P = performance reproduc
 | StarVLA framework | Our preset | Released checkpoint | Reported | E | T | P |
 |---|---|---|---|---|---|---|
 | CosmoPredict2GR00T | Cosmos-Predict2-2B · block hook · gr00t | `StarVLA/WM4A-CosmoPredict-GR00T-LIBERO-4in1` (50k) | 94.7 (3 suites; libero_10 incomplete) | | | |
-| WanOFT | Wan2.2-TI2V-5B · block hook · oft | `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1` (60k) | 91.6 | | | |
+| WanOFT | Wan2.2-TI2V-5B · block hook · oft | `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1` (60k) | 91.6 | ✓ (93.25 both sides) | | |
 | CosmoPredict2OFT / PI | Cosmos · oft / layerwise_fm | – (tech report 95.8 / 95.5 @30k) | 95.8 / 95.5 | – | | |
 | WanGR00T / WanPI | Wan · gr00t / layerwise_fm | – (`StarVLA/Wan2.2-5B-PI-SIMPLE` is from starVLA-WBC) | – | – | | |
 | ACT (VM4A) | none · ACT (LeRobot ≤0.3 API, chunk 50) | – | original ACT paper | – | | |
@@ -193,6 +193,10 @@ Wan); to recover per checkpoint before the training parity run.
 - WM4A: LIBERO's two views are stacked as a 2-frame video; the Wan VAE turns 2 frames into 1 latent frame, so **the
   wrist image is dropped**. VAE encode is stochastic (`latent_dist.sample()`). Cosmos never zeroes padded T5 positions;
   the released Wan checkpoint predates Wan's text zero-padding fix. The video DiT is fine-tuned (2.5e-5), not frozen.
+- WanOFT (found in the parity runs, "Port: WanOFT" below): diffusers 0.37.1, not 0.39 (0.39 normalizes the VAE's RMS
+  norm in float32); the server's `.to(bfloat16)` also rounds diffusers' float32 RoPE tables, and the rotation runs in
+  bf16; torch 2.6's `rms_norm` adds `eps` rounded to bf16; StarVLA's latent normalization takes `1.0 / std` after
+  casting `std` to bf16; the DiT's tokens are a transposed view (the mean pooling's reduction order follows it).
 - Qwen2.5 prompt via `qwen_vl_utils.process_vision_info`; CosmosReason2 does not force left padding; M1 lower-cases
   instructions only at inference.
 
@@ -200,6 +204,7 @@ Wan); to recover per checkpoint before the training parity run.
 - Code: `third_party/starVLA/<commit7>`, the last commit before each released LIBERO checkpoint's upload (their advice:
   checkpoint-time code): `2318d9d` (Qwen2.5-VL OFT / GR00T / FAST, uploaded 2025-10-28), `4924ce3` (Qwen3-VL-PI,
   2025-12-17), `f18fbc2` (Qwen3-VL-OFT, 2025-12-30; its run id `1226_libero4in1_qwen3oft`). Same requirements.txt.
+  WanOFT: `36f7c19`, the commit in the run's wandb metadata, with diffusers 0.37.1 (`envs/diffusers_0.37.1`).
 - `envs/starvla_ref` (server, Python 3.10): their requirements.txt (transformers 4.57.0, accelerate 1.5.2, deepspeed
   0.16.9, numpy 1.26.4), torch 2.6.0+cu124, flash-attn 2.7.4.post1. `envs/starvla_libero` (client): LIBERO @8f1084e,
   robosuite 1.4.0, mujoco 3.2.3, numpy 1.24.4; its `cv2` is 4.11.0 (opencv-python 4.11.0.86 is pulled in next to the
@@ -284,6 +289,57 @@ Wan); to recover per checkpoint before the training parity run.
    samples: inputs, targets and predictions bit-equal on every rank; every element of our reduced gradients within
    the bf16 reduction-order bound of the exact mean of the reference's local gradients (max |x - m| / bound 0.70-0.71,
    none missing); gradient norm 31.840113 vs DeepSpeed's 31.840586 (its partitioned sum order).
+
+## Port: WanOFT (WM4A, `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1`)
+Reference: starVLA @ `36f7c19` (the run's wandb commit; its LIBERO client and server tooling differ from f18fbc2's in
+formatting only), diffusers **0.37.1** and transformers 4.57.0 (the run's `requirements.txt`), torch 2.6.0+cu124. On
+<host>: `third_party/starVLA/36f7c19` (its config's relative `base_wm` resolves through
+`playground/Pretrained_models/Wan-AI/Wan2.2-TI2V-5B-Diffusers` -> `models/Wan-AI/Wan2.2-TI2V-5B-Diffusers`, rev
+`b8fff73`, the revision Evo-DexBench pins: configs and tokenizer; every weight is in the checkpoint), envs/starvla_ref /
+starvla_parity with `envs/diffusers_0.37.1` (`pip install --no-deps --target`) first on `PYTHONPATH`.
+- Backbone `WanWMConfig` (`WanWorldModel`): our `models/backbone/wan` (FastWAM's port of DiffSynth's Wan) with
+  `WanDiTConfig(diffusers=True)`, diffusers' `WanTransformer3DModel` arithmetic: adaLN modulation
+  (`scale_shift_table + temb.float()`), the FP32LayerNorms and the gated residuals in float32, rounded to bf16 in
+  between (the cross-attention residual in bf16); RoPE from real cos / sin tables (float64 -> float32 buffers [1024,
+  128], interleaved pairs, columns time / height / width = 44 / 42 / 42) that the model-wide `.to(bfloat16)` rounds,
+  the rotation `x1 * cos - x2 * sin` in bf16 (DiffSynth: complex128); the q / k norms through `F.rms_norm` (torch 2.6
+  adds `eps` rounded to bf16, 9.98e-7: our float32 1e-6 changed ~21 token rows from block 18 on, one prompt in two);
+  the float32 sinusoid of `Timesteps(flip_sin_to_cos, shift 0)` cast to the time embedder's dtype, one per token (all
+  clean: t = 0); the tokens stay the patch embedding's transposed view. The features are the last block's output [B,
+  390, 3072]; the DiT's output layer (computed and discarded by the reference) is not run.
+- Text: UMT5 = our `WanTextEncoder` (Wan's T5), bit-equal to transformers' `UMT5EncoderModel` in bf16; the Diffusers
+  folder's tokenizer.json, the instruction as given (`WanTokenizer(clean=False)`, no CoT prompt), padded to 512,
+  padded positions as encoded (36f7c19 predates the zero padding).
+- Images: the client's cv2 INTER_AREA 256 -> 224, then diffusers' `VideoProcessor`: PIL lanczos to 832 x 480, `/ 255`
+  in float32, `2x - 1`; the two views as frames [agentview, wrist]. The VAE (`WanVAE`, = `AutoencoderKLWan` 0.37.1:
+  its RMS norm in bf16) encodes the first 1 + 4k frames: the policy keeps frame 0 explicitly. `encode(sample=True)`:
+  mean + exp(clamp(logvar, -30, 20) / 2) * N(0, 1), drawn in bf16 from the default CUDA generator (one draw per call;
+  `generator` when given). Normalization as StarVLA writes it: `(z - mean.to(bf16)) * (1.0 / std.to(bf16))`, the
+  reciprocal of the bf16 std in bf16 (the VAE's own normalization, a float32 reciprocal, changed ~1/3 of the latents).
+- Reader + head: the features' mean over the tokens in bf16 (the `autocast(float32)` region does not cover `mean`),
+  `query_proj` (= `action_query_proj`, Linear(3072, 8 x 3072)) in float32 -> [B, 8, 3072], the OFT MLP-ResNet in
+  float32; out: the client's un-normalization (as QwenOFT).
+- Converter: `WAN_NAMES` (transformers' UMT5, diffusers' DiT and VAE -> ours; the tied `encoder.embed_tokens`
+  dropped), the config checked against the Diffusers folder's component configs; `load_processor` takes
+  `tokenizer/tokenizer.json` there. Training start (`init_policy`): not ported (T is not started).
+
+## Parity results (<host>, `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1`)
+1. **Open loop** (`scripts/parity/starvla_wan.py`, envs/starvla_parity + diffusers 0.37.1, one A100): the reference's
+   own `predict_action` (36f7c19, `.to(bfloat16)`) after the client's resize vs ours on 4 observations (3 prompts), the
+   default CUDA generator seeded alike per call; forward hooks on both sides: **all 43 recorded intermediates identical
+   on every observation** (UMT5 ids / mask / output, the VAE encoder's input and posterior parameters, the latents, the
+   text / time embeddings and time projection, the patch embedding, all 30 block outputs and the last one's strides,
+   the queries, the head output), and the normalized chunk and the canonical actions identical (PARITY_PASS).
+2. **Closed loop** (`scripts/parity/starvla_closed_loop.{sh,py}` with `STARVLA_RUN=WM4A-Wan2d2-OFT-LIBERO-4in1
+   STARVLA_REF=36f7c19`, the server on diffusers 0.37.1; its per-call CPU offload of UMT5 and the VAE, copies only, is
+   skipped with `--no-offload`, ~15x faster), <host>, 2026-12-05. **Small control with the unmodified server** (offload
+   kept), libero_spatial 2 trials per task: **289 / 289 calls identical, 20 / 20 episodes, 18 / 20 on both sides**.
+   **Full, 50 trials per task**: libero_spatial **6947 / 6947 calls identical, 500 / 500 episodes, 473 / 500 = 94.6%
+   on both sides**; libero_goal **7364 / 7364, 500 / 500, 478 / 500 = 95.6%** (reference and ours on two different
+   A100-SXM4-80GB); libero_object **8882 / 8882, 500 / 500, 485 / 500 = 97.0%**; libero_10 **18098 / 18098, 500 /
+   500, 429 / 500 = 85.8%**. All four suites: **41291 / 41291 calls identical, 2000 / 2000 episodes same outcome,
+   1865 / 2000 = 93.25% on both sides** (card at 60k: 87.4 / 95.4 / 97.8 / 86.0, 91.6; the card's runs are unseeded,
+   and its eval is the same protocol: the VAE sample's noise differs per run).
 
 ## Training-parity checklist (from the independent review, 2026-11-27; before T is claimed)
 - Done: PIL bicubic training resize, float16-rounded targets, "first_last" padding (in the processor; the step check

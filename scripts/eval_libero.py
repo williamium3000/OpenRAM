@@ -25,9 +25,9 @@ actions (gripper binarized), 256x256 frames, simulator in envs/vla0_ref (the ref
   CUDA_VISIBLE_DEVICES=0 python scripts/eval_libero.py --model vla0 --preset vla0 \
       --ckpt ~/openram/models/ankgoyal/vla0-libero/model_last --run-dir ~/openram/runs/<exp>
 `--model starvla` evaluates a released StarVLA run directory (QwenOFT on Qwen3-VL, e.g.
-`StarVLA/Qwen3-VL-OFT-LIBERO-4in1`; base VLM `--base-vlm`) or our export with StarVLA's LIBERO eval
-(docs/models/starvla.md): openpi's env side (`--preset openpi`, one env per task), the model's 8-action chunk run open
-loop (replan 8), 256x256 frames (the processor resizes to 224 as the client), bf16 (the server's `.to(bfloat16)`),
+`StarVLA/Qwen3-VL-OFT-LIBERO-4in1`; base VLM `--base-vlm`; WanOFT: `--base-vlm` = the Wan2.2-TI2V-5B-Diffusers
+folder) or our export with StarVLA's LIBERO eval (docs/models/starvla.md): openpi's env side (`--preset openpi`, one
+env per task), the model's 8-action chunk run open loop (replan 8), 256x256 frames (the processor resizes to 224 as the client), bf16 (the server's `.to(bfloat16)`),
 simulator in envs/starvla_libero (its client's packages); run in envs/starvla_parity for the reference's kernels:
   CUDA_VISIBLE_DEVICES=0 OPENRAM_ROOT=~/openram PYTHONPATH=. ~/openram/envs/starvla_parity/bin/python \
       scripts/eval_libero.py --model starvla --preset openpi --ckpt ~/openram/models/StarVLA/Qwen3-VL-OFT-LIBERO-4in1 \
@@ -77,8 +77,11 @@ SEED = 42  # both references: configs/train.yaml `seed`
 # envs/pi05_libero openpi's LIBERO client (setup_pi05_ref.sh); envs/vla0_ref VLA-0's (setup_vla0_ref.sh).
 # LIBERO-Plus: + "_plus". Replan: configs/sim_libero.yaml; openpi's examples/libero/main.py; VLA-0 ensembles every step.
 SIM_ENVS = {"fast_wam": "libero", "image_wam": "imagewam_eval", "pi05": "pi05_libero", "vla0": "vla0_ref",
-            "starvla": "starvla_libero", "smolvla": "smolvla_ref", "simvla": "simvla_libero"}  # fmt: skip
-REPLAN = {"fast_wam": 10, "image_wam": 10, "pi05": 5, "vla0": 1, "starvla": 8, "smolvla": 1, "simvla": 5}
+            "starvla": "starvla_libero", "smolvla": "smolvla_ref", "simvla": "simvla_libero",
+            "lingbot_va": "starvla_libero"}  # fmt: skip
+REPLAN = {"fast_wam": 10, "image_wam": 10, "pi05": 5, "vla0": 1, "starvla": 8, "smolvla": 1, "simvla": 5,
+          "lingbot_va": 16}  # fmt: skip
+LINGBOT_SEED, LINGBOT_STEPS_WAIT, LINGBOT_MAX_STEPS = 42, 5, {"libero_10": 795}  # its client: 5 no-ops, timestep < 800
 
 
 def compile_like_reference(core: FastWAMCore) -> None:
@@ -235,7 +238,8 @@ def load_starvla(ckpt: str, base_vlm: str | None, fast: str | None = None) -> tu
     c = policy.config
     assert isinstance(c, StarVLAConfig)
     params = {"ckpt": ckpt, "policy": "starvla", "head": c.head, "dtype": "bfloat16 (whole model)",
-              "attn": c.backbone.attn_implementation, "torch": torch.__version__}  # fmt: skip
+              "backbone": type(c.backbone).__name__, "attn": getattr(c.backbone, "attn_implementation", "sdpa"),
+              "torch": torch.__version__}  # fmt: skip
     return policy.to(torch.bfloat16).to("cuda").eval(), processor, params
 
 
@@ -276,6 +280,24 @@ def load_simvla(ckpt: str, base_vlm: str | None) -> tuple[Any, Any, dict]:
     return policy.to("cuda").eval(), processor, params
 
 
+def load_lingbot_va(ckpt: str) -> tuple[Any, Any, dict]:
+    """The released diffusers-layout folder (`robbyant/lingbot-va-posttrain-libero-long`) or our export, bf16."""
+    from openram.models.auto import AutoPolicy, AutoProcessor
+    from openram.models.lingbot_va.convert_lingbot_va_checkpoint import load_release
+    from openram.models.lingbot_va.processing_lingbot_va import LingBotVAProcessor
+
+    if (Path(ckpt) / "transformer").is_dir():
+        policy = load_release(ckpt).to_dtype(torch.bfloat16)
+        processor = LingBotVAProcessor(policy.config, tokenizer_file=Path(ckpt) / "tokenizer/tokenizer.json")
+    else:
+        policy, processor = AutoPolicy.from_pretrained(ckpt, dtype=torch.bfloat16), AutoProcessor.from_pretrained(ckpt)
+    c = policy.config
+    params = {"ckpt": ckpt, "policy": "lingbot_va", "dtype": "bf16", "torch": torch.__version__,
+              "num_inference_steps": c.num_inference_steps, "action_num_inference_steps": c.action_num_inference_steps,
+              "guidance_scale": c.guidance_scale}  # fmt: skip
+    return policy.to("cuda").eval(), processor, params
+
+
 def libero_plus_tasks() -> dict[tuple[str, int], str]:
     path = f"{os.environ['OPENRAM_ROOT']}/third_party/LIBERO-plus/libero/libero/benchmark/task_classification.json"
     return libero.libero_plus_tasks(json.loads(Path(path).read_text()))
@@ -297,16 +319,19 @@ def evaluate(policy, processor, params: dict, args: argparse.Namespace, tasks: l
         num_trials=args.num_trials, seed=args.seed, replan_steps=args.replan_steps, image_size=size,
         num_workers=args.num_workers, python=f"{os.environ['OPENRAM_ROOT']}/envs/{args.sim_env}/bin/sim-python",
         run_dir=args.run_dir, params=params | {"libero_plus": categories is not None}, categories=categories,
-        num_steps_wait=args.num_steps_wait, max_steps=args.max_steps, raw_actions=args.model in ("pi05", "vla0", "smolvla", "simvla"),
+        num_steps_wait=args.num_steps_wait, max_steps=args.max_steps, raw_actions=args.model in ("pi05", "vla0", "smolvla", "simvla", "lingbot_va"),
         episodes_per_env=args.episodes_per_env, noise_per_episode=args.model in ("pi05", "smolvla", "simvla"),
-        device_noise=args.model == "starvla", lerobot=args.preset == "lerobot",
+        device_noise=args.model in ("starvla", "lingbot_va"), lerobot=args.preset == "lerobot",
+        lingbot=args.preset == "lingbot",
     )  # fmt: skip
 
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument(
-        "--model", choices=["fast_wam", "image_wam", "pi05", "vla0", "starvla", "smolvla", "simvla"], required=True
+        "--model",
+        choices=["fast_wam", "image_wam", "pi05", "vla0", "starvla", "smolvla", "simvla", "lingbot_va"],
+        required=True,
     )
     ap.add_argument("--ckpt", required=True, help="a released .pt, or our trainer's policy/step_* export")
     ap.add_argument("--sigma-shift", type=float, help="fast_wam: 1.0 for optional_idm, 5.0 for uncond")
@@ -322,11 +347,12 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, help=f"env seed and per-call noise seed (default {SEED})")
     ap.add_argument("--num-steps-wait", type=int, help=f"no-op steps after reset (default {libero.NUM_STEPS_WAIT})")
     ap.add_argument("--max-steps", nargs="+", metavar="SUITE=N", help="max policy steps per suite (default: SUITES)")
-    ap.add_argument("--preset", choices=["openpi", "vla0", "lerobot", "simvla"], help="openpi's env side instead of the defaults: seed 7, 10 "
+    ap.add_argument("--preset", choices=["openpi", "vla0", "lerobot", "simvla", "lingbot"], help="openpi's env side instead of the defaults: seed 7, 10 "
                     "no-op steps, its max steps (not with --seed / --num-steps-wait / --max-steps); vla0: the same, with "
                     "a fresh env every 5 episodes (its launch: one process per task and 5 init states); lerobot: "
                     "LeRobot v0.4.0's (seed 1000 + trial, its reset, 280 / 280 / 300 / 520); simvla: openpi's with "
-                    "800 / 800 / 800 / 900")  # fmt: skip
+                    "800 / 800 / 800 / 900; lingbot: LingBot-VA's client (128x128 renders, every step's frames to the "
+                    "policy, 5 no-ops, timestep < 800, a fresh env per episode, seeded with 42)")  # fmt: skip
     ap.add_argument("--episodes-per-env", type=int, help="a fresh (re-seeded) env every N episodes of a task")
     ap.add_argument("--num-workers", type=int, default=20)
     ap.add_argument("--sim-env", help="conda env (with sim-python) the simulator workers run in; default: SIM_ENVS")
@@ -353,6 +379,11 @@ def main() -> None:
             ap.error("--preset simvla sets --seed / --num-steps-wait / --max-steps")
         args.seed, args.num_steps_wait = libero.OPENPI_SEED, libero.OPENPI_STEPS_WAIT
         args.max_steps = libero.SIMVLA_MAX_STEPS
+    elif args.preset == "lingbot":
+        if any(x is not None for x in explicit):
+            ap.error("--preset lingbot sets --seed / --num-steps-wait / --max-steps")
+        args.seed, args.num_steps_wait, args.max_steps = LINGBOT_SEED, LINGBOT_STEPS_WAIT, LINGBOT_MAX_STEPS
+        args.episodes_per_env = 1
     elif args.preset in ("openpi", "vla0"):
         if any(x is not None for x in explicit):
             ap.error("--preset openpi sets --seed / --num-steps-wait / --max-steps")
@@ -373,6 +404,8 @@ def main() -> None:
         loaded = load_smolvla(args.ckpt, args.base_vlm)
     elif args.model == "simvla":
         loaded = load_simvla(args.ckpt, args.base_vlm)
+    elif args.model == "lingbot_va":
+        loaded = load_lingbot_va(args.ckpt)
     elif args.model == "image_wam":
         load = load_image_wam_trained if Path(args.ckpt).is_dir() else load_image_wam  # our export / released .pt
         loaded = load(args.ckpt, args.text_len or (128 if args.libero_plus else 512))

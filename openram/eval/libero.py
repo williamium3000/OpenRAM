@@ -178,6 +178,8 @@ def evaluate(
     noise_per_episode: bool = False,
     device_noise: bool = False,
     lerobot: bool = False,
+    lingbot: bool = False,
+    reseed: bool = False,
 ) -> dict[str, Any]:
     """Run `num_trials` episodes (init states 0..num_trials-1) of each (suite, task_id); `params` (checkpoint,
     inference settings) is recorded with the protocol in the config and the result. `categories` (LIBERO-Plus) labels
@@ -192,7 +194,9 @@ def evaluate(
     `device_noise` the policy device's default generator, seeded with `seed` here and advancing over all calls
     (StarVLA's flow heads and QwenFast: their server draws from the unseeded global CUDA RNG, which is seeded alike for
     parity; call order = the reference's with one worker). `lerobot`: the env side of LeRobot v0.4.0's LIBERO eval
-    (`openram.envs.libero.LiberoEnv`; with raw float32 actions)."""
+    (`openram.envs.libero.LiberoEnv`; with raw float32 actions). `lingbot`: the env side of LingBot-VA's client
+    (`LiberoEnv(lingbot=True)`: renders at `image_size`, every executed step's frames go to the policy). `reseed`: the
+    Cosmos Policy eval's per-step reseeding of the simulator's RNGs (`LiberoEnv._reseed`)."""
     max_steps = {s: max_steps[s] if max_steps else SUITES[s][1] for s, _ in tasks}
     config = params | {
         "tasks": [list(t) for t in tasks], "num_trials": num_trials, "seed": seed, "replan_steps": replan_steps,
@@ -200,7 +204,8 @@ def evaluate(
         "noise": "the policy device's default generator, seeded with seed" if device_noise else
                  f"{'one' if noise_per_episode else 'fresh'} CPU torch.Generator(seed) per "
                  f"{'episode' if noise_per_episode else 'policy call'}, one observation per call",
-        "raw_actions": raw_actions, "episodes_per_env": episodes_per_env, "lerobot": lerobot,
+        "raw_actions": raw_actions, "episodes_per_env": episodes_per_env, "lerobot": lerobot, "lingbot": lingbot,
+        "reseed": reseed,
     }  # fmt: skip
     run_dir.mkdir(parents=True, exist_ok=True)
     _write_json(run_dir / "config.yaml", config)
@@ -221,7 +226,8 @@ def evaluate(
     def make(w: Worker) -> None:
         suite, task_id = w.job
         w.send("make", suite=suite, task_id=task_id, seed=seed, image_size=image_size, max_steps=max_steps[suite],
-               num_steps_wait=num_steps_wait, raw_actions=raw_actions, lerobot=lerobot)  # fmt: skip
+               num_steps_wait=num_steps_wait, raw_actions=raw_actions, lerobot=lerobot, lingbot=lingbot,
+               reseed=reseed)  # fmt: skip
 
     def act(w: Worker, obs: dict[str, Any]) -> Any:
         sample = {k: torch.from_numpy(v) if isinstance(v, np.ndarray) else v for k, v in obs.items()}

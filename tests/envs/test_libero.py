@@ -178,3 +178,34 @@ def test_lerobot_protocol(monkeypatch):
     sim.calls.clear()
     assert e.step([[0.25] + [0.0] * 6] * 3)[1:] == (True, 2)
     assert sim.calls[2:] == [("seed", None), ("init", 0.0), "reset", [0, 0, 0, 0, 0, 0, -1]]
+
+
+def test_lingbot_protocol(monkeypatch):
+    """LingBot-VA's client: renders at the model's size, waits with [0] * 7, float32 actions, every step's frames
+    flipped vertically only, and no stop at max_steps within a call (its client checks between chunks)."""
+
+    class LingBotSim(FakeSim):
+        def step(self, action):
+            if not isinstance(action, list):
+                assert isinstance(action, np.ndarray) and action.dtype == np.float32
+                action = action.tolist()
+            return super().step(action)
+
+    sim, sizes = LingBotSim(), []
+
+    def make_sim(suite, task_id, seed, resolution):
+        sizes.append(resolution)
+        return sim, "t", np.zeros((1, 1))
+
+    monkeypatch.setattr(libero, "make_sim", make_sim)
+    e = libero.LiberoEnv("libero_10", 0, seed=0, image_size=(8, 8), max_steps=2, num_steps_wait=1, raw_actions=True,
+                         lingbot=True)  # fmt: skip
+    assert sizes == [8]
+    obs = e.reset(trial=0)
+    assert sim.calls[2] == [0.0] * 7 and obs["observation.images.agentview_rgb"].shape == (1, 8, 8, 3)
+    obs, success, steps = e.step([[0.1] + [0.0] * 6] * 3)
+    assert (success, steps) == (False, 3)
+    np.testing.assert_array_equal(
+        obs["observation.images.eye_in_hand_rgb"][2], raw_obs()["robot0_eye_in_hand_image"][::-1]
+    )
+    assert obs["observation.images.agentview_rgb"].shape == (3, 8, 8, 3)

@@ -1,0 +1,192 @@
+# LingBot-VA spec (port target)
+
+Source: `Robbyant/lingbot-va` @ `7c6ffa9` (Apache-2.0; HEAD on 2026-12-04, unchanged since the survey), the released
+`robbyant/lingbot-va-posttrain-libero-long` (HF rev `0e89d1e`, 2026-04-24) and its post-training set
+`robbyant/libero-long-lerobot` (rev `8c0313b`). Paths below are relative to the repo root. Survey notes:
+docs/survey/wam_repos.md, "LingBot-VA". The release is the *shared-backbone* model, not the paper's MoT.
+
+## Architecture (`wan_va/modules/model.py`, `WanTransformer3DModel`, a fork of diffusers' Wan transformer)
+- Wan2.2-TI2V-5B blocks (30 x [adaLN self-attention, affine-normed cross-attention to UMT5 text, adaLN FFN], 3072
+  wide, 24 heads x 128, FFN 14336), shared by video and action tokens. The release's own transformer config has no
+  `action_dim` (default 30) and `attn_mode: flex` (the server overrides it with `attn_mode="torch"`).
+- Inputs: video latents (Wan2.2 VAE, 48 channels, /16 spatial, /4 temporal) patchified 1x2x2 and embedded by a
+  **Linear** (`patch_embedding_mlp`, 192 -> 3072; Wan's Conv3d is gone); actions [30 channels, F, N, 1] by
+  `action_embedder` (Linear 30 -> 3072), one token per action.
+- Time: per-token timesteps (one per latent frame, repeated over its tokens); video and actions have their own time
+  embedders (`condition_embedder`, `condition_embedder_action`, a deep copy); the text projection is
+  `condition_embedder.text_embedder` for both.
+- Heads: `proj_out` (video velocity, 4 patch positions x 48 channels per token, patch-major) and `action_proj_out`
+  (Linear 3072 -> 30), after the shared adaLN output norm (`scale_shift_table` + temb).
+- RoPE: 3-D (time / height / width = 44 / 42 / 42 of the head dim), positions from `get_mesh_id`: latent patch (f,
+  h, w) at (f + frame offset, h, w) int64; action k of N in latent frame f at (f + (k + 1) / (N + 1), -1, -1) float32
+  (between the video frames). Angles = position x float64 inverse frequencies, rounded to float32, `torch.polar` ->
+  complex64; q / k rotated as complex128 (float64 pairs) and rounded back to bf16.
+- Precision: every parameter bf16 at compute (the server shards the model with FSDP2,
+  `MixedPrecisionPolicy(param_dtype=bf16)`, even on one GPU); the adaLN modulation (`scale_shift_table + temb.float()`),
+  the FP32 LayerNorms and the gated residuals in float32, rounded to bf16 in between; the cross-attention residual
+  and the output-norm modulation (`scale_shift_table + temb`, bf16) in bf16; the timestep sinusoid in float32, cast to
+  the time embedder's (bf16) dtype. Attention: `F.scaled_dot_product_attention` on [B, H, L, D] transposed views
+  (no mask at inference).
+
+## Inference (`wan_va/wan_va_server.py`, `configs/va_libero_cfg.py`; ours: `LingBotVAPolicy`)
+Autoregressive over chunks of `frame_chunk_size` = 4 latent frames = 16 env steps (`action_per_frame` = 4 actions per
+latent frame; the VAE turns 4 frames into one latent frame, so every env step is a video frame).
+- Per episode (`_reset`): empty KV caches (per block, a pool of `attn_window // 2` = 15 chunks x (128 video + 16 action
+  tokens) slots, batch 2 with CFG); prompt and empty-prompt UMT5 embeddings (`_get_t5_prompt_embeds`: diffusers'
+  `prompt_clean`, `T5TokenizerFast` padded / truncated to 512, `UMT5EncoderModel` in bf16, positions past the length
+  zeroed).
+- Chunk (`_infer`): noise `torch.randn` on the device in bf16 from the **global, unseeded CUDA RNG** (video [1, 48, 4,
+  8, 16], then actions [1, 30, 4, 4, 1]). Video: 20 steps of the shift-5 schedule + a final t = 0 pass, CFG 5 (batch
+  [cond, empty prompt], `uncond + 5 (cond - uncond)`); in the first chunk latent frame 0 is the observed latent at
+  t = 0. Actions: 50 steps of the **shift-0.05** schedule + a t = 0 pass, no guidance (but still batch 2: the cond
+  half is used); in the first chunk the first latent frame's actions are 0 at t = 0; unused action channels are
+  zeroed before every pass. Every step's pass attends to the cache + itself and frees its slots again; the final
+  t = 0 passes keep their K/V as "predicted". `video_exec_step` (-1) truncates the video schedule (partial denoising;
+  not used).
+- Sampler (`utils/scheduler.py`, `FlowMatchScheduler(shift, sigma_min=0, extra_one_step=True)`): sigmas =
+  linspace(1, 0, n + 1)[:-1] shifted (s u / (1 + (s - 1) u)), t = 1000 sigma, Euler `x + v (sigma_next - sigma)` (bf16
+  sample, float32 sigmas), the step found by `argmin |timesteps - t|`.
+- Cache write-back (`_compute_kv_cache`, after the client executed the chunk): drop the predicted K/V, VAE-encode the
+  executed steps' frames (streaming encoder: the causal-conv cache carries over the whole episode; the first call
+  encoded the first frame alone), prepend the first latent in the first chunk, and write video then actions at t = 0
+  as observed. The actions written are the *predicted* ones (`state=action` from the client), re-normalized.
+- Images: per camera [T, 128, 128, 3] uint8 -> float32 -> bilinear resize to 128 (identity) -> / 255 * 2 - 1 ->
+  bf16; both cameras as the VAE batch; latent mean / std normalization in float32 (`(mu - mean) * (1 / std)`),
+  latents of the two cameras side by side -> [1, 48, T', 8, 16]. VAE = diffusers `AutoencoderKLWan` in bf16.
+- Actions: model space = q01 / q99 quantiles -> [-1, 1] over the 30-channel layout (LIBERO: channels 0-6 = the 7-d
+  delta EEF + gripper; release stats in `va_libero_cfg.norm_stat`); out: `(a + 1) / 2 (q99 - q01 + 1e-6) + q01`
+  (`(a + 1) / 2` in bf16), channels 0-6, float32, **gripper continuous** (not binarized).
+- Code vs paper: code 20 video / 50 action steps (+1 each) for LIBERO (25 / 50 for RoboTwin) vs the paper's 3 / 10;
+  no asynchronous execution, no FDM grounding loss; the client's `imagine` flag is never read.
+
+## LIBERO-Long eval protocol (`evaluation/libero/client.py`, `launch_{server,client}.sh`)
+- `libero_10` only (the checkpoint is LIBERO-Long only), tasks 0-9, **50 episodes per task** (`--test-num 50`),
+  episode i = init state i; a **new `OffScreenRenderEnv` per episode**, `camera_heights = camera_widths = 128`, **no
+  env seed** (fixture placement on `reset` comes from the unseeded global numpy RNG; the published number is not
+  seeded).
+- Reset: `env.reset()`, `set_init_state`, then **5 steps of `[0] * 7`** (gripper 0, not -1).
+- Observations: `agentview_image[::-1]`, `robot0_eye_in_hand_image[::-1]` (**vertical flip only**), no resize, no
+  state input.
+- Loop: `while env.env.timestep < 800` (the 5 settle steps count; checked only between chunks, so an episode can run
+  to 800 + 15): one chunk; execute its actions one by one (the first chunk skips its first 4 actions: 12 steps, then
+  16 per chunk), stop at `done` (success); every executed step's observation is collected and sent back with the
+  predicted actions (`compute_kv_cache`).
+- Server: `torch.distributed.run --nproc_per_node 1`, `--config-name libero`; noise from the unseeded CUDA RNG.
+- Reported (README): LIBERO-Long **98.5 +- 0.5** (Spatial / Object / Goal 98.5 / 99.6 / 97.2 come from other
+  checkpoints, not released). Issue #121: a from-scratch run of the released recipe reached 77.8 on LIBERO-Long.
+
+## Training (`wan_va/train.py`, `configs/va_libero_train_cfg.py`, `dataset/lerobot_latent_dataset.py`)
+- Data: one sample = one whole episode segment (`action_config` in `episodes.jsonl`) as precomputed VAE latents per
+  camera (`latents/chunk-000/<cam>/episode_{i}_{start}_{end}.pth`, bf16, with the T5 embedding of the task and the
+  sampled `frame_ids`); cameras side by side in latent width; batch size 1. The released LIBERO-Long set ships these
+  latents (the extractor itself is not released). Actions: the frames from `frame_ids[0]`, prefixed by
+  `4 * frame_stride` zero actions (the first latent frame's, raw zeros *before* normalization), quantile-normalized,
+  clipped to +-1.5, 30-channel layout with a channel mask. Text: 10% of samples get the empty prompt's embedding
+  (`cfg_prob`).
+- Noise (`_add_noise`): one timestep per latent frame (shared over the batch), `sample_timestep_id` = floor(1000 u)
+  on the 1000-step training grid; video shift 5, action shift 0.05; with p = 0.5 (one coin per batch) the clean video
+  copy is noised at its own per-frame timesteps from ids in [500, 1000) (sigma <= ~0.83) and those timesteps are fed
+  as its time condition; actions never. `chunk_size ~ U{1..4}`, `window_size ~ U{4..64}` per step.
+- Forward (`forward_train`): the whole batch packed into one sequence [noisy video | clean video | noisy actions |
+  clean actions], padded to a multiple of 128, FlexAttention (`torch.compile`d, fixed tile sizes) with the
+  block-causal teacher-forcing mask (`FlexAttnFunc._get_mask_mod`): chunk c's video has frame id 2c, its actions
+  2c + 1; clean sees clean with id <= its own, noisy sees clean with id < its own and noisy with the same id, all
+  within one sample and |id difference| <= window. So a chunk's actions see the *clean same-chunk video* (inverse
+  dynamics on the future), the video never sees the current chunk's actions.
+- Loss: velocity (noise - x0) MSE, per-frame `bsmntw` weights (Gaussian bump over the training timesteps), per-frame
+  mean then mean (actions over the used channels), `latent_loss + action_loss`, each / grad-accumulation steps.
+- Optimizer: AdamW (fused) lr 1e-5, betas (0.9, 0.95), eps 1e-8, wd 0.1, 10 warmup steps then constant, grad clip 2.0,
+  FSDP2 (float32 masters, bf16 compute, float32 reduce) with per-block activation checkpointing; LIBERO: 5000 steps,
+  batch 1 x 8 GPUs x grad-accumulation 10 (global 80 segments); init = `wan22_pretrained_model_name_or_path`
+  (`robbyant/lingbot-va-base`).
+
+## Port (`openram/models/lingbot_va`)
+- `LingBotVATransformer` keeps the release's parameter names (`convert_lingbot_va_checkpoint.py` loads the diffusers
+  folder strictly; UMT5 and the VAE renamed to our `backbone/wan` modules with StarVLA's rules). Inference arithmetic
+  is the reference's op for op (see Precision); the KV cache (`LayerKVCache`) is the reference's slot allocator (slot
+  order = the order of keys in attention, so it matters for bit parity).
+- `LingBotVAPolicy` is stateful: `encode_observation` gets the frames observed since the previous call (the first
+  frame on the episode's first call) and writes them to the cache with the executed actions; `sample_actions` returns
+  the steps to execute (12 in the first chunk, then 16) in env units. Noise: the device's default generator in bf16
+  (eval with `device_noise`).
+- `LingBotVAProcessor`: frames -> [1, cameras, 3, T, H, W] in [-1, 1] float32, prompt and empty prompt token ids
+  (`WanTokenizer`: `prompt_clean` without ftfy, identical on LIBERO's ASCII instructions).
+- Backbone reuse: UMT5 = `backbone/wan/text_encoder.py` (bit-equal to transformers' `UMT5EncoderModel` in bf16 per
+  StarVLA's port), VAE = `backbone/wan/vae.py` called chunk-wise with a carried cache; the DiT is LingBot's own (linear
+  patch embedding, action stream, complex RoPE at arbitrary positions, KV cache), not `backbone/wan/dit.py`.
+
+## Reference env (`envs/lingbot_ref` on <host>)
+torch 2.9.0+cu126, torchvision 0.24.0, diffusers 0.36.0, transformers 4.55.2 (requirements.txt; the HF README says
+transformers 5.0.0), numpy 1.26.4, **Python 3.11** (the README pins 3.10.16; openram needs >= 3.11, and the torch build,
+which decides the kernels, is the pinned one). `flash_attn` is only imported (`attn_mode="torch"` at inference): the
+parity scripts register a stub module. Repo at `third_party/lingbot-va` (7c6ffa9); release at
+`models/robbyant/lingbot-va-posttrain-libero-long` (23 GB), post-training set at `data/robbyant/libero-long-lerobot`.
+LIBERO simulator: `envs/starvla_libero` (official LIBERO 8f1084e with robosuite 1.4.0, MuJoCo 3.2.3, Python 3.10; the
+reference only says "the official instructions"), for both sides.
+
+## Parity results (<host>, one A100, envs/lingbot_ref)
+1. **Open loop** (`scripts/parity/lingbot_va.py`): the reference server's own `VA_Server.infer` (`libero` config,
+   single-process torch.distributed + FSDP2 as `launch_server.sh`) vs `LingBotVAPolicy`, one episode of LIBERO-Long
+   training video (episode 0) fed with the client's protocol (first frame, then 12 and 16 frames per chunk, the
+   predicted actions written back), 4 chunks, the CUDA RNG seeded alike before each chunk: **PARITY_PASS**, every
+   check identical: the prompt / empty-prompt UMT5 embeddings, the first latent, every transformer call's output
+   (21 video passes + 51 action passes per chunk, CFG batch 2, and the 2 cache write-back passes), all 30 blocks' KV
+   caches after each chunk and each write-back (keys, values, valid slots, ids, predicted flags) and the actions:
+   1350 checks (225 in the first chunk, 375 in each later one).
+   Found on the way: (a) transformers 4.55 does *not* keep UMT5's `wo` in float32 under `torch_dtype=bf16`
+   (`_keep_in_fp32_modules` applies to float16 only): the text encoder is plain bf16, our `WanTextEncoder` is
+   bit-equal to it; (b) einops' `rearrange(actions, 'b c f h w -> b (f h w) c')` is a strided view, not a copy: the
+   action embedder's GEMM on a contiguous copy differs in the last bf16 bit (max 0.002), which grows to 0.12 in the
+   actions over 50 steps, so ours feeds the same strided view.
+2. **Closed loop** (`scripts/parity/lingbot_va_closed_loop.{py,sh}`): the reference server + its LIBERO client
+   (websocket, as released) vs `openram.eval.libero.evaluate` with `--preset lingbot` settings, EGL without MSAA, env
+   seeded per episode and the CUDA RNG once (both sides). LIBERO-Long task 0, 2 episodes: **PARITY_PASS**, all 37
+   policy calls identical (sha1 of every uint8 frame sent, float32 actions executed), episodes identical (success at
+   287 / 281 steps). **All 10 tasks x 2 episodes (init states 0, 1): PARITY_PASS**, all 375 policy calls
+   identical, all 20 episodes identical in success and steps: 19 / 20 successes on both sides (task 7 trial 1 fails
+   at 796 steps, i.e. it ran into the 800-timestep limit; successes take 166-463 steps). Episodes beyond 15 chunks
+   exercise the KV cache's eviction. ~1.5-2 min per episode per side on one A100 (21 + 51 passes of the 5B DiT per
+   chunk), so the full 500-episode LIBERO-Long eval is ~15 h on one GPU (not run).
+3. **Training step** (`scripts/parity/lingbot_va_train.{py,sh}`, 2 A100s, torchrun; 3 steps x 2 ranks, released
+   LIBERO-Long samples 42 / 32 / 120 / 29 / 478 / 70 = 60-85 latent frames each, init = the released LIBERO-Long
+   transformer, `cfg_prob` 0, accumulation 1, RNGs seeded with 42 + rank on both sides): the reference `Trainer`
+   (FSDP2 per attn1 / attn2 / ffn / block / model, checkpoint-wrapped blocks, fused AdamW, LambdaLR) vs
+   `openram.trainer.train` (FSDP2 per block, foreach AdamW, `hf_warmup` 10 steps, `min_lr_ratio` 1, clip 2.0,
+   float32 reduction, `cast_forward_inputs=False`).
+   - LR identical every step (0, 1e-6, 2e-6). **Losses identical** at steps 0 and 1: ours logs the mean over ranks,
+     which equals the mean of the reference's per-rank losses to all printed digits (step 0: video 0.0773206726,
+     action 0.0507682711; step 1: 0.0499437079 / 0.0874837488); so are all random draws (per-frame timesteps, noise,
+     the noisy-history coin, chunk / window sizes) and the FlexAttention forward.
+   - **Gradients not identical**: after the backward only 31 / 835 (rank 0) and 61 / 835 (rank 1) gradient shards
+     are bit-equal at step 0 (step 0 has lr 0, so the parameters stay identical: 839 / 839); the gradient norm
+     (sqrt of the ranks' local norms squared: 0.9199) matches, i.e. the differences are rounding-level. From step 1
+     the parameters differ (4 / 839 equal) and the step-2 action loss drifts (0.074547 vs 0.074494).
+   - Root cause not isolated yet. Candidates: a non-deterministic backward (FlexAttention's Triton backward or an
+     atomic accumulation: then the reference also differs from itself; `lingbot_train_refref` in the GPU queue reruns
+     the reference into `ref2` to check, `compare_refref.txt`), the FSDP unit layout (we shard per block, the
+     reference also per attn1 / attn2 / ffn: only the reduce-scatter grouping differs, elementwise in theory) and
+     fused vs foreach AdamW (only matters after a non-zero lr, i.e. not for step 0's gradients). **T is therefore not
+     reached**: losses match, gradients match only to rounding.
+
+## Full training run (P): recipe sketch, not launched
+- Reference recipe (`va_libero_train_cfg.py`, `run_va_posttrain.sh` with NGPU=8): init `robbyant/lingbot-va-base`
+  (transformer only differs; ~10 GB to download), the released LIBERO-Long latent set (500 episodes, one sample per
+  episode segment), 5000 optimizer steps of 8 GPUs x 1 episode x 10 accumulation passes (global 80 episodes per
+  step, ~16 epochs), AdamW lr 1e-5 (10 warmup steps from 0, then constant), betas (0.9, 0.95), wd 0.1, clip 2.0,
+  `cfg_prob` 0.1 (needs `empty_emb.pt`, the empty prompt's UMT5 embedding, not in the release: computed with the
+  reference's `_get_t5_prompt_embeds("")`), noise augmentation p = 0.5, random chunk 1-4 / window 4-64. Judged
+  against: the released checkpoint's LIBERO-Long success (README 98.5; our closed-loop eval of it, below) and issue
+  #121's from-scratch reproduction (77.8).
+- Ours on 8 A100-80GB (FSDP2 over 8 ranks: float32 masters + AdamW states 80 GB in total = 10 GB / GPU; bf16 compute,
+  float32 reduction, per-block activation checkpointing as the reference; one episode of ~70 latent frames is ~5k
+  tokens per pass), the same global batch: 8 ranks x 10 passes of one episode. Cost estimate (not measured):
+  ~6 x 5.1e9 x 5e3 x 4/3 = 2e14 FLOPs per pass, ~1.5-2 s at 100-150 TFLOP/s, so ~15-20 s per step and ~1 day for
+  5000 steps on 8 GPUs (2 days on 4 with 20 passes).
+- Missing pieces before launching: (1) the trainer collates a step's samples into one tensor batch and splits it into
+  micro-batches, but the reference's samples are whole episodes of different lengths: the trainer needs per-sample
+  micro-batches (a list of per-pass input dicts) or the processor must pad, which changes the attention / loss
+  arithmetic; (2) the reference's AdamW is `fused=True` (ours: foreach), to be checked for bit-equality in T; (3) a
+  latent-dataset adapter (`dataset/lerobot_latent_dataset.py`: actions from the parquet frames at `frame_ids`, the
+  first latent frame's zero actions, quantile normalization and clip, 30-channel layout) as an openram dataset;
+  (4) `empty_emb.pt`.
+- Eval: `scripts/eval_libero.py --model lingbot_va --preset lingbot --suites libero_10` (500 episodes).

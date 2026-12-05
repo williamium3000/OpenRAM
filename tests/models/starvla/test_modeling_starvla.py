@@ -17,8 +17,15 @@ from openram.models.backbone.qwen2_5_vl import (
     Qwen2_5VLVisionConfig,
 )
 from openram.models.backbone.qwen3_vl import Qwen3VLConfig, Qwen3VLTextConfig, Qwen3VLTokenIds, Qwen3VLVisionConfig
+from openram.models.backbone.wan.dit import WanDiTConfig
+from openram.models.backbone.wan.text_encoder import WanTextEncoderConfig
 from openram.models.starvla import StarVLAConfig, StarVLAPolicy, StarVLAProcessor
-from openram.models.starvla.configuration_starvla import FASTHeadConfig, GR00THeadConfig, LayerwiseFMHeadConfig
+from openram.models.starvla.configuration_starvla import (
+    FASTHeadConfig,
+    GR00THeadConfig,
+    LayerwiseFMHeadConfig,
+    WanWMConfig,
+)
 from openram.models.starvla.convert_starvla_checkpoint import rename
 from openram.models.starvla.modeling_starvla import GR00THead, LayerwiseFMHead, TransformerBlock
 from tests.models.vla0.tiny import TASKS, tiny_tokenizer
@@ -49,6 +56,7 @@ def tiny_config(tokenizer_file) -> StarVLAConfig:
 
 def tiny_config_qwen2_5(tokenizer_file) -> StarVLAConfig:
     q3 = tiny_config(tokenizer_file)
+    assert isinstance(q3.backbone, Qwen3VLConfig)
     t = q3.backbone.token_ids
     backbone = Qwen2_5VLConfig(
         text=Qwen2_5VLTextConfig(vocab_size=q3.backbone.text.vocab_size, hidden_size=32, intermediate_size=64,
@@ -208,6 +216,7 @@ class TestStarVLAFASTPolicy(TestStarVLAPolicy):
         first, im_end = tok.token_to_id("<robot_action_0>"), tok.token_to_id("<|im_end|>")
         assert first is not None and im_end is not None
         c = tiny_config_qwen2_5(self.tokenizer_file)
+        assert isinstance(c.backbone, Qwen2_5VLConfig)
         text = dataclasses.replace(c.backbone.text, vocab_size=tok.get_vocab_size())
         backbone = dataclasses.replace(c.backbone, text=text)
         t = backbone.token_ids
@@ -269,6 +278,68 @@ class TestStarVLAQwen2_5Policy(TestStarVLAPolicy):
 
     def get_config(self):
         return tiny_config_qwen2_5(self.tokenizer_file)
+
+
+def t5_tokenizer(path):
+    """A T5-like word-level tokenizer over the test tasks: `</s>` appended, `<pad>` = 0."""
+    from tokenizers import models, pre_tokenizers, processors
+
+    words = ["<pad>", "</s>", "<unk>", *sorted({w for t in TASKS for w in t.split()})]
+    tok = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.WhitespaceSplit()  # type: ignore[assignment]
+    tok.post_processor = processors.TemplateProcessing(single="$A </s>", special_tokens=[("</s>", 1)])  # type: ignore[assignment]
+    file = path / "tokenizer.json"
+    tok.save(str(file))
+    return file
+
+
+def tiny_wan_config(tokenizer_file) -> StarVLAConfig:
+    vocab = Tokenizer.from_file(str(tokenizer_file)).get_vocab_size()
+    wan = WanWMConfig(
+        dit=WanDiTConfig(diffusers=True, hidden_dim=24, ffn_dim=32, freq_dim=16, text_dim=16, num_heads=2,
+                         attn_head_dim=12, num_layers=2, rope_max_seq_len=16),
+        text=WanTextEncoderConfig(vocab=vocab, dim=16, dim_attn=16, dim_ffn=32, num_heads=2, num_layers=2, num_buckets=8),
+        vae_dim=4, vae_dec_dim=4, text_len=8, height=64, width=64,
+    )  # fmt: skip
+    return StarVLAConfig(backbone=wan, chunk=2, image_size=16)
+
+
+class TestStarVLAWanPolicy(TestStarVLAPolicy):
+    """WanOFT: the Wan2.2 world model (UMT5 and VAE frozen; the VAE posterior is sampled, from the generator) read
+    through the mean over its tokens and a linear map to the action queries."""
+
+    is_deterministic = False  # the VAE posterior sample
+    params_allowed_without_grad = ("backbone.dit.head",)  # the DiT's output layer: only the block features are read
+    overfit_steps = 600
+
+    @pytest.fixture(autouse=True)
+    def _tokenizer(self, tmp_path):
+        self.tokenizer_file = t5_tokenizer(tmp_path)
+
+    def get_config(self):
+        return tiny_wan_config(self.tokenizer_file)
+
+    def model_space_actions(self, model_inputs):
+        return model_inputs["actions"]
+
+    def test_processor_train_infer_consistency(self):
+        """The views are resized with PIL bicubic in training, cv2 INTER_AREA at inference (the reference's); the
+        text is the same."""
+        _, processor, samples = self._build()
+        train, infer = processor(samples, mode="train"), processor(self._strip_targets(samples), mode="infer")
+        for key in ("text_ids", "text_mask"):
+            assert torch.equal(train[key], infer[key]), key
+        assert train["video"].shape == infer["video"].shape == (len(samples), 3, 2, 64, 64)
+
+    def test_the_vae_keeps_the_first_frame_only(self):
+        """LIBERO's two views as a 2-frame video: the VAE encodes 1 + 4k frames, the wrist view never matters."""
+        config = self.get_config()
+        torch.manual_seed(0)
+        policy, processor = StarVLAPolicy(config).eval(), self.get_processor(config)
+        inputs = processor(self._strip_targets(make_samples(config, 2)), mode="infer")
+        other = inputs | {"video": torch.cat([inputs["video"][:, :, :1], -inputs["video"][:, :, 1:]], dim=2)}
+        a, b = (policy.predict_action(x, generator=torch.Generator().manual_seed(0)).actions for x in (inputs, other))
+        assert torch.equal(a, b)
 
 
 def test_prompt_and_queries(tmp_path):
@@ -347,10 +418,61 @@ def test_rename_covers_the_release_layout():
     assert rename("action_model.state_encoder.layer1.weight") is None
     assert rename("action_model.model.proj_out_1.weight") == "head.model.proj_out_1.weight"  # GR00T: used
     assert rename("action_model.model.proj_out_1.weight", "pi") is None  # QwenPI: unused
+    # WanOFT (transformers' UMT5, diffusers' Wan DiT and VAE)
+    assert rename("backbone.text_encoder.encoder.embed_tokens.weight") is None  # tied to `shared`
+    assert rename("action_query_proj.weight") == "query_proj.weight"
     with pytest.raises(ValueError):
         rename("action_model.model.unknown.weight")
     with pytest.raises(ValueError):
         rename("action_model.model.extra.weight")
+
+
+def test_rename_maps_the_wan_release_layout():
+    """Release names of each kind (diffusers / transformers layout) map onto our tensors of the full-size model (the
+    whole checkpoint loads strictly in `load_policy`)."""
+    with torch.device("meta"):
+        ours = set(StarVLAPolicy(StarVLAConfig(backbone=WanWMConfig())).state_dict())
+    t, d, v = "backbone.text_encoder.", "backbone.transformer.", "backbone.vae."
+    release = {
+        t + "shared.weight": "text_encoder.token_embedding.weight",
+        t + "encoder.block.3.layer.0.SelfAttention.q.weight": "text_encoder.blocks.3.attn.q.weight",
+        t + "encoder.block.3.layer.0.SelfAttention.relative_attention_bias.weight":
+            "text_encoder.blocks.3.pos_embedding.embedding.weight",
+        t + "encoder.block.3.layer.0.layer_norm.weight": "text_encoder.blocks.3.norm1.weight",
+        t + "encoder.block.3.layer.1.DenseReluDense.wi_0.weight": "text_encoder.blocks.3.ffn.gate.0.weight",
+        t + "encoder.block.3.layer.1.DenseReluDense.wi_1.weight": "text_encoder.blocks.3.ffn.fc1.weight",
+        t + "encoder.block.3.layer.1.DenseReluDense.wo.weight": "text_encoder.blocks.3.ffn.fc2.weight",
+        t + "encoder.block.3.layer.1.layer_norm.weight": "text_encoder.blocks.3.norm2.weight",
+        t + "encoder.final_layer_norm.weight": "text_encoder.norm.weight",
+        d + "patch_embedding.weight": "dit.patch_embedding.weight",
+        d + "condition_embedder.text_embedder.linear_2.bias": "dit.text_embedding.2.bias",
+        d + "condition_embedder.time_embedder.linear_1.weight": "dit.time_embedding.0.weight",
+        d + "condition_embedder.time_proj.weight": "dit.time_projection.1.weight",
+        d + "blocks.7.attn1.to_q.weight": "dit.blocks.7.self_attn.q.weight",
+        d + "blocks.7.attn2.to_out.0.bias": "dit.blocks.7.cross_attn.o.bias",
+        d + "blocks.7.attn2.norm_k.weight": "dit.blocks.7.cross_attn.norm_k.weight",
+        d + "blocks.7.norm2.weight": "dit.blocks.7.norm3.weight",
+        d + "blocks.7.ffn.net.0.proj.weight": "dit.blocks.7.ffn.0.weight",
+        d + "blocks.7.ffn.net.2.bias": "dit.blocks.7.ffn.2.bias",
+        d + "blocks.7.scale_shift_table": "dit.blocks.7.modulation",
+        d + "proj_out.weight": "dit.head.head.weight",
+        d + "scale_shift_table": "dit.head.modulation",
+        v + "quant_conv.weight": "vae.conv1.weight",
+        v + "post_quant_conv.bias": "vae.conv2.bias",
+        v + "encoder.conv_in.weight": "vae.encoder.conv1.weight",
+        v + "encoder.down_blocks.1.resnets.0.conv_shortcut.weight": "vae.encoder.downsamples.1.downsamples.0.shortcut.weight",
+        v + "encoder.down_blocks.1.resnets.1.norm2.gamma": "vae.encoder.downsamples.1.downsamples.1.residual.3.gamma",
+        v + "encoder.down_blocks.1.downsampler.time_conv.weight": "vae.encoder.downsamples.1.downsamples.2.time_conv.weight",
+        v + "encoder.mid_block.attentions.0.to_qkv.weight": "vae.encoder.middle.1.to_qkv.weight",
+        v + "encoder.mid_block.resnets.1.conv1.weight": "vae.encoder.middle.2.residual.2.weight",
+        v + "encoder.norm_out.gamma": "vae.encoder.head.0.gamma",
+        v + "decoder.conv_out.bias": "vae.decoder.head.2.bias",
+        v + "decoder.up_blocks.0.resnets.2.conv2.weight": "vae.decoder.upsamples.0.upsamples.2.residual.6.weight",
+        v + "decoder.up_blocks.0.upsampler.resample.1.weight": "vae.decoder.upsamples.0.upsamples.3.resample.1.weight",
+    }  # fmt: skip
+    for name, want in release.items():
+        assert rename(name) == "backbone." + want, name
+        assert "backbone." + want in ours, want
 
 
 def test_config_replace_validates():

@@ -331,16 +331,23 @@ class WanVAE(nn.Module):
         self.register_buffer("mean", torch.tensor(LATENT_MEAN).view(shape), persistent=False)
         self.register_buffer("inv_std", torch.tensor(LATENT_STD).reciprocal().view(shape), persistent=False)
 
-    def encode(self, video):
-        """[B, 3, 1+4k, H, W] in [-1, 1] -> normalized latent mean [B, 48, 1+k, H/16, W/16]."""
+    def encode(self, video, sample=False, generator=None, normalize=True):
+        """[B, 3, 1+4k, H, W] in [-1, 1] -> latents [B, 48, 1+k, H/16, W/16] (`normalize`: by LATENT_MEAN / STD): the
+        posterior mean, or with `sample` a draw from the posterior as diffusers' `latent_dist.sample()` (mean +
+        exp(logvar / 2) * N(0, 1), the noise drawn in the latents' dtype from `generator`, else from the default
+        generator of the latents' device)."""
         if video.shape[2] % 4 != 1:  # the reference silently drops the trailing frames
             raise ValueError(f"Number of frames must be 1 + 4k, got {video.shape[2]}.")
         x = _patchify(video)
         feat_cache = [None] * _num_causal_convs(self.encoder)
         chunks = [x[:, :, :1]] + [x[:, :, 1 + 4 * i : 5 + 4 * i] for i in range(x.shape[2] // 4)]
         out = torch.cat([self.encoder(chunk, feat_cache, [0]) for chunk in chunks], 2)
-        mu = self.conv1(out).chunk(2, dim=1)[0]
-        return (mu - self.mean.to(mu.dtype)) * self.inv_std.to(mu.dtype)
+        mu, logvar = self.conv1(out).chunk(2, dim=1)
+        if sample:
+            std = torch.exp(0.5 * torch.clamp(logvar, -30.0, 20.0))
+            device = mu.device if generator is None else generator.device
+            mu = mu + std * torch.randn(mu.shape, generator=generator, device=device, dtype=mu.dtype).to(mu.device)
+        return (mu - self.mean.to(mu.dtype)) * self.inv_std.to(mu.dtype) if normalize else mu
 
     def decode(self, latents):
         """Normalized latents [B, 48, T, h, w] -> video [B, 3, 1+4(T-1), 16h, 16w] clamped to [-1, 1]."""

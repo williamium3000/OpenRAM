@@ -19,6 +19,7 @@ import itertools
 import json
 import math
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -27,6 +28,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import yaml
+from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
@@ -50,6 +52,8 @@ class TrainingArguments:
     # rest: `lr`), all scaled by the same schedule (StarVLA's per-module learning rates)
     betas: tuple[float, float] = (0.9, 0.999)
     weight_decay: float = 0.0  # AdamW, on every trainable parameter
+    hf_weight_decay: bool = False  # instead transformers' Trainer groups: decayed ones, then the undecayed (LayerNorm
+    # parameters and names with bias / layernorm / rmsnorm / norm), per lr group
     warmup_ratio: float = 0.0  # linear warmup from lr / warmup_steps over int(total_steps * warmup_ratio) steps,
     hf_warmup: bool = False  # instead transformers' warmup: from lr 0 (the first update) over ceil(...) steps,
     min_lr_ratio: float = 0.0  # then cosine from lr down to min_lr_ratio * lr
@@ -87,6 +91,20 @@ class TrainingArguments:
     save_every: int = 0  # steps between saves (training state ckpt/ + policy export policy/); always one at the end
     save_max: int | None = 1  # saves kept in each of ckpt/ and policy/, the oldest deleted first; None: all
     max_steps: int | None = None  # stop early; the schedule still spans num_epochs
+
+
+# Copied from transformers 4.57.3 (Apache-2.0) trainer.py Trainer.get_decay_parameter_names + trainer_pt_utils.py
+# get_parameter_names
+def hf_decayed(model: nn.Module) -> set[str]:
+    """Names of the parameters transformers' Trainer decays: not in an nn.LayerNorm, no bias / norm in the name."""
+    patterns = [re.compile(p) for p in (r"bias", r"layernorm", r"rmsnorm", r"(?:^|\.)norm(?:$|\.)", r"_norm(?:$|\.)")]
+
+    def names(m: nn.Module) -> list[str]:
+        out = [f"{n}.{p}" for n, c in m.named_children() for p in names(c)
+               if not isinstance(c, nn.LayerNorm) and not any(r.search(f"{n}.{p}".lower()) for r in patterns)]  # fmt: skip
+        return out + [k for k in m._parameters if not any(r.search(k.lower()) for r in patterns)]
+
+    return set(names(model))
 
 
 def lr_multiplier(
@@ -281,12 +299,17 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
     delay_of = {p: max([d for m, d in args.lr_delays.items() if matches(names[p], m)], default=0) for p in params}
     # per lr (`lr_groups`' order, then the rest) and delay; foreach kernels cannot mix sharded and replicated parameters
     groups, delays = [], []
+    decays = hf_decayed(policy) if args.hf_weight_decay else set(names.values())
     for lr in dict.fromkeys([*args.lr_groups.values(), args.lr]):
         for delay in sorted(set(delay_of.values())):
-            for kind in (True, False):
-                g = [p for p in params if lr_of[p] == lr and delay_of[p] == delay and isinstance(p, DTensor) == kind]
-                groups += [{"params": g, "lr": lr}] if g else []
-                delays += [delay] if g else []
+            for decay in (True, False):
+                for kind in (True, False):
+                    g = [p for p in params if lr_of[p] == lr and delay_of[p] == delay and
+                         (names[p] in decays) == decay and isinstance(p, DTensor) == kind]  # fmt: skip
+                    groups += (
+                        [{"params": g, "lr": lr, "weight_decay": args.weight_decay if decay else 0.0}] if g else []
+                    )
+                    delays += [delay] if g else []
     base_lrs = [g["lr"] for g in groups]
     optimizer = torch.optim.AdamW(groups, lr=args.lr, betas=args.betas, weight_decay=args.weight_decay)
     # EMA of the fp32 weights (sharded like them), from the initial weights, updated after every optimizer step
