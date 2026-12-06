@@ -10,3 +10,7 @@ hf download robbyant/lingbot-va-posttrain-libero-long --revision 0e89d1e75301998
   --local-dir "$OPENRAM_ROOT/models/robbyant/lingbot-va-posttrain-libero-long"
 hf download robbyant/libero-long-lerobot --repo-type dataset --revision 8c0313b1c7cd9fa3798798479cbf59b11af8979d \
   --local-dir "$OPENRAM_ROOT/data/robbyant/libero-long-lerobot"
+# - models/robbyant/lingbot-va-base: the post-training init (`wan22_pretrained_model_name_or_path`); its UMT5, VAE and
+#   tokenizer are the release's (same files), so only the transformer is downloaded (~10 GB)
+hf download robbyant/lingbot-va-base --revision 68b7bc1b35da6ddc67ea94c4ceb58d768fbb3f9c --include "transformer/*" \
+  --local-dir "$OPENRAM_ROOT/models/robbyant/lingbot-va-base"

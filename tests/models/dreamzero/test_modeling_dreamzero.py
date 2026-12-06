@@ -178,6 +178,19 @@ def test_processor_layout_state_and_actions(tmp_path):
     torch.testing.assert_close(back[0, 0], torch.tensor([1.0] * 7 + [0.5]))  # relative 0.5 + joints 0.5; gripper
 
 
+def test_processor_train_stacks_reference_samples(tmp_path):
+    """`mode="train"`: samples already in the reference's training format, stacked into the policy's inputs."""
+    tok = tmp_path / "tokenizer.json"
+    from tokenizers import Tokenizer, models
+
+    Tokenizer(models.WordLevel({"<pad>": 0, "</s>": 1, "<unk>": 2}, unk_token="<unk>")).save(str(tok))
+    proc = DreamZeroProcessor(DreamZeroConfig(), None, tokenizer_file=tok)
+    samples = [{k: v[0] for k, v in _train_inputs(seed).items()} for seed in range(2)]
+    out = proc(samples, "train")
+    for k, v in _train_inputs(1).items():
+        assert torch.equal(out[k][1], v[0]), k
+
+
 def test_q99_roundtrip():
     stats = {"q01": torch.tensor([-2.0, 0.0]), "q99": torch.tensor([2.0, 0.0])}
     x = torch.tensor([[1.0, 0.3]], dtype=torch.float64)

@@ -37,3 +37,18 @@ def test_evaluate_passes_each_models_settings(monkeypatch, tmp_path, model, conf
     eval_libero.evaluate(Stub(config), None, {}, args, [("libero_goal", 0)], None)
     assert seen["image_size"] == size and seen["raw_actions"] is raw and seen["num_steps_wait"] == 30
     assert seen["noise_per_episode"] is (model == "pi05")
+
+
+def test_gr00t_runs_its_own_protocol(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(eval_libero, "load_gr00t", lambda ckpt, vlm: ("policy", "processor", {"ckpt": ckpt}))
+    monkeypatch.setattr(eval_libero.gr00t_libero, "evaluate", lambda *a, **kw: seen.update(kw) or
+                        {"suites": {}, "average": 0.0, "wall_time_s": 0.0})  # fmt: skip
+    argv = ["x", "--model", "gr00t", "--ckpt", "c", "--suites", "libero_goal", "--run-dir", str(tmp_path)]
+    monkeypatch.setattr("sys.argv", argv)
+    eval_libero.main()
+    assert seen["seed"] == 0 and seen["num_trials"] == 10 and seen["params"] == {"ckpt": "c"}
+    assert seen["tasks"] == [("libero_goal", i) for i in range(10)]
+    monkeypatch.setattr("sys.argv", [*argv, "--replan-steps", "4"])
+    with pytest.raises(SystemExit):
+        eval_libero.main()

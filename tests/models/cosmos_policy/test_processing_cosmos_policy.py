@@ -76,3 +76,11 @@ def test_save_load_roundtrip(processor, tmp_path):
     _, s = sample(1)
     a, b = processor([s], mode="infer"), loaded([s], mode="infer")
     assert all(torch.equal(a[k], b[k]) for k in a)
+
+
+def test_train_mode_stacks_samples_in_input_format(processor):
+    from openram.models.cosmos_policy.processing_cosmos_policy import TRAIN_KEYS
+
+    samples = [{k: torch.full((2,), float(i)) for k in TRAIN_KEYS} for i in range(3)]
+    out = processor(samples, mode="train")
+    assert set(out) == set(TRAIN_KEYS) and all(torch.equal(out[k][:, 0], torch.arange(3.0)) for k in TRAIN_KEYS)

@@ -60,16 +60,17 @@ def reference_model(model_dir: Path, layers: int, weights):
     return model.to(device="cuda", dtype=torch.bfloat16).train()
 
 
-def make_batch(data: Path, tokenizer_dir: Path, episode: int):
+def make_batch(data: Path, tokenizer_dir: Path, episode: int, start: int = 0):
+    """Frames start .. start + 32 of the episode, random states / actions seeded by episode + start."""
     ep = load_episode(data, episode)
     config = DreamZeroConfig()
     stats = {"oxe_droid": {}}
     proc = DreamZeroProcessor(config, stats, tokenizer_file=tokenizer_dir / "tokenizer.json")
-    frames = {c: torch.from_numpy(ep.frames[c][:33]) for c in CAMERAS}
+    frames = {c: torch.from_numpy(ep.frames[c][start : start + 33]) for c in CAMERAS}
     images = proc.tile_views(frames)[None]  # [1, 33, 352, 640, 3]
     tok = WanTokenizer(tokenizer_dir / "tokenizer.json", 512)
     ids, mask = tok([config.prompt.format(task=ep.task.lower())])
-    g = torch.Generator().manual_seed(episode)
+    g = torch.Generator().manual_seed(episode + start)
     state = torch.zeros(1, 4, 64)
     state[..., :8] = torch.rand(1, 4, 8, generator=g) * 2 - 1
     action = torch.zeros(1, 96, 32)

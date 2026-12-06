@@ -12,6 +12,8 @@
   it): min / max to [-1, 1] in float64, then bf16. Actions back from [-1, 1] as the reference's numpy (float32, then
   float64 with the stats).
 - Text: T5-11B embeddings [512, 1024] looked up by instruction in the released table (`libero_t5_embeddings.pkl`).
+- Training (`mode="train"`): samples already in the policy's input format (`TRAIN_KEYS`, from the reference's LIBERO
+  dataset: scripts/parity/cosmos_policy_train*.py), stacked; the dataset pipeline itself is not ported.
 """
 
 from __future__ import annotations
@@ -30,6 +32,16 @@ from openram.models.cosmos_policy.configuration_cosmos_policy import CosmosPolic
 from openram.processing_utils import PolicyProcessor
 
 TEXT_EMBEDDINGS_NAME = "text_embeddings.safetensors"
+TRAIN_KEYS = (
+    "video",
+    "text_embeddings",
+    "actions",
+    "proprio",
+    "future_proprio",
+    "value",
+    "world_model",
+    "value_sample",
+)
 
 
 def jpeg(image: np.ndarray, quality: int = 95) -> np.ndarray:
@@ -71,8 +83,10 @@ class CosmosPolicyProcessor(PolicyProcessor):
         return torch.stack([blank] + [f for f in frames for _ in range(4)], dim=1)
 
     def __call__(self, samples: list[dict[str, Any]], mode: Literal["train", "infer"]) -> dict[str, torch.Tensor]:
-        if mode == "train":
-            raise NotImplementedError("training samples come from the reference's LIBERO dataset (docs)")
+        if (
+            mode == "train"
+        ):  # samples already in the policy's input format (the reference dataset's, see docs), stacked
+            return {k: torch.stack([s[k] for s in samples]) for k in TRAIN_KEYS}
         c = self.config
         videos, proprio = [], []
         for s in samples:

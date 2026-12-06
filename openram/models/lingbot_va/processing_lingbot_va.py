@@ -42,11 +42,10 @@ class LingBotVAProcessor(PolicyProcessor):
             views.append(F.interpolate(x, size=self.config.image_size, mode="bilinear", align_corners=False)[None])
         return torch.cat(views, dim=0) / 255.0 * 2.0 - 1.0
 
-    def __call__(self, samples: list[dict[str, Any]], mode: Literal["train", "infer"]) -> dict[str, torch.Tensor]:
-        if mode == "train":  # the reference's latent-dataset samples (`LatentLeRobotDataset.__getitem__`), stacked
-            return {
-                k: torch.stack([s[k] for s in samples]) for k in ("latents", "text_emb", "actions", "actions_mask")
-            }
+    def __call__(self, samples: list[dict[str, Any]], mode: Literal["train", "infer"]) -> Any:
+        if mode == "train":  # the latent-dataset samples (`LingBotLatentDataset`), one pass each (episodes differ in
+            # length; the reference trains on batches of one, accumulating gradients)
+            return [{k: s[k][None] for k in ("latents", "text_emb", "actions", "actions_mask")} for s in samples]
         if len(samples) != 1:
             raise ValueError("LingBot-VA inference runs one episode per call")
         ids, mask = self.tokenizer([samples[0]["task"]])

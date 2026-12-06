@@ -22,6 +22,7 @@ from typing import Literal
 
 import torch
 import yaml
+from safetensors.torch import load_file
 
 from openram.models.backbone.qwen2_5_vl import Qwen2_5VLConfig, load_qwen2_5_vl
 from openram.models.backbone.qwen2_5_vl import modeling_qwen2_5_vl as m25
@@ -35,7 +36,7 @@ from openram.models.starvla.configuration_starvla import (
     StarVLAConfig,
     WanWMConfig,
 )
-from openram.models.starvla.modeling_starvla import FASTHead, StarVLAPolicy, WanWorldModel, build_head
+from openram.models.starvla.modeling_starvla import FASTHead, Float32Linear, StarVLAPolicy, WanWorldModel, build_head
 from openram.models.starvla.processing_starvla import StarVLAProcessor
 
 HEAD_NAMES = [
@@ -239,19 +240,39 @@ def load_policy(run_dir: str | Path, base_vlm: str | Path) -> StarVLAPolicy:
     return policy.eval()
 
 
+def load_wan(base: Path, config: WanWMConfig) -> WanWorldModel:
+    """The Wan2.2-TI2V-5B-Diffusers folder's UMT5, DiT and VAE (`from_pretrained(torch_dtype=torch.bfloat16)`: bf16) in
+    a `WanWorldModel` built on the meta device (strict)."""
+    sd = {}
+    for sub in ("text_encoder", "transformer", "vae"):
+        for f in sorted((base / sub).glob("*.safetensors")):
+            sd |= {n: v.bfloat16() for k, v in load_file(str(f)).items() if (n := rename(f"backbone.{sub}.{k}"))}
+    with torch.device("meta"):
+        model = WanWorldModel(config)
+    model.load_state_dict({k.removeprefix("backbone."): v for k, v in sd.items()}, strict=True, assign=True)
+    model.reset_buffers()
+    return model
+
+
 def init_policy(base_vlm: str | Path, config: StarVLAConfig | None = None) -> StarVLAPolicy:
     """The training start (`build_framework`): the base VLM's weights (bf16, as `from_pretrained(dtype=torch.bfloat16)`
-    loads them) and a freshly initialized head (float32, torch's default init; GR00T's embeddings N(0, 0.02))."""
+    loads them; WanOFT: the Wan2.2-TI2V-5B-Diffusers folder's) and a freshly initialized head (float32, torch's default
+    init; GR00T's embeddings N(0, 0.02); WanOFT's `query_proj` too)."""
     config = config or StarVLAConfig()
     with torch.device("meta"):
         policy = StarVLAPolicy(config)
     b = config.backbone
-    if isinstance(b, WanWMConfig):
-        raise NotImplementedError("WanOFT's training start (the base Wan2.2 weights) is not ported")
-    policy.backbone = load_qwen2_5_vl(base_vlm, b) if isinstance(b, Qwen2_5VLConfig) else load_qwen3_vl(base_vlm, b)
     policy.head = build_head(config)
-    if isinstance(policy.head, FASTHead):
-        policy.head.lm_head.weight = policy.backbone.language_model.embed_tokens.weight
+    if isinstance(b, WanWMConfig):
+        policy.backbone = load_wan(Path(base_vlm), b)
+        policy.query_proj = Float32Linear(config.width, config.chunk * config.width)
+    else:
+        policy.backbone = (
+            load_qwen2_5_vl(base_vlm, b) if isinstance(b, Qwen2_5VLConfig) else load_qwen3_vl(base_vlm, b)
+        )
+        if isinstance(policy.head, FASTHead):
+            policy.head.lm_head.weight = policy.backbone.language_model.embed_tokens.weight
+    policy.post_init()  # (the frozen modules of the new backbone)
     return policy
 
 

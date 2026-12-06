@@ -132,30 +132,74 @@ What it took: the augmentation's RNG draws in their order, including the two `ra
 transformers' weight-decay groups (no decay on LayerNorm parameters and bias / norm names, decayed group first:
 `TrainingArguments.hf_weight_decay`, added to openram/trainer, off by default).
 
+**T, 2 GPUs** (`scripts/parity/gr00t_train.{sh,py}` with N = 2, <host>, 2026-12-05, **TRAIN_PARITY_PASS**): the same
+setup on two processes each side: their `Gr00tTrainer` + DeepSpeed ZeRO-2 under torchrun vs our FSDP2 trainer, batch 4
+per rank, 4 steps, rank r's step s = batch k = 2s + r of the samples (their trainer hands the dataset to a plain
+DataLoader, unsharded: their dataset shards by rank, so the parity stream does too; ours: `ResumableSampler(shuffle=
+False)`), Python / NumPy RNG seeded per batch k, torch's per rank and step. Per rank and step the model inputs and the
+loss identical; per step **all 537 reduced gradients identical** (theirs: DeepSpeed's averaged float32 partitions
+before clipping, all-gathered; ours: the FSDP2 shards, gathered); **all 537 float32 masters identical** after the 4
+steps. With two ranks the bf16 averages agree: DeepSpeed divides by 2 and sums, FSDP2 averages (halving is exact).
+Losses rank 0 / 1: 0.0057678 / 0.0106201, 0.0123291 / 0.0036621, 0.0532227 / 0.0393066, 0.0173340 / 0.0088501; grad
+norms 0.239115, 0.508537, 0.965955, 0.407342. The step-3 norm differs by one float32 ulp (0.9659545421600342 vs
+0.965954601764679): both sum the ranks' float32 partial norms, over DeepSpeed's flat partitions vs FSDP2's dim-0
+shards; below `max_grad_norm` the clip scale is exactly 1 (above it the scale could differ by an ulp). The 1-GPU run
+re-checked with the same script: unchanged, all identical.
+
+**Standard eval entry** (`scripts/eval_libero.py --model gr00t`, `openram/eval/gr00t_libero.py`): their env side
+differs from `openram.eval.libero`'s (no init states, `reset()` placements, no wait steps, 720 steps, 5 async envs
+batched per call, episodes counted until >= n finished), so `--model gr00t` runs their harness in-process
+(`run_rollout_gymnasium_policy` with their `libero_sim` env and `MultiStepWrapper`, in envs/gr00t_ref) with our policy
+behind their policy interface, seeded as `--seed` (default 0), 10 episodes per task (README), cuDNN deterministic,
+and writes the usual run dir (config.yaml, metrics.jsonl, status.json, results.json). Checked against the closed-loop
+parity's stored reference runs (runs/gr00t_cl/<suite>/ref.pt) through the entry itself, every call recorded as the
+parity does (driver in runs/gr00t_eval_check/), without MSAA (`PYTHONPATH=.:scripts/parity/no_msaa`), 2026-12-06:
+**libero_goal 330 / 330 calls identical, libero_object 448 / 448**, every episode's success and length identical
+(CLOSED_LOOP_PASS; 101 / 101 on both); ~7 / ~10 min per suite on one A100.
+
 ## Plan / status
 1. E open loop: done, all four suites bit-identical.
 2. E closed loop: done, all four suites identical call by call (runs/gr00t_cl/{libero_10b,libero_goal,libero_object,
    libero_spatial}/).
-3. T: done (one GPU, 4 steps). A 2-GPU run (their ZeRO-2 partitioning across ranks) is not done.
-4. P (not launched): recipe sketch below.
+3. T: done (one GPU and two GPUs, 4 steps; runs/gr00t_train1, runs/gr00t_train2).
+4. P: recipe, data parity and a smoke run done (below); the full runs are not launched.
 
 ## Open items
-- `scripts/eval_libero.py` has no GR00T preset: their env side (no init states, unseeded `reset()` placements, no wait
-  steps, 720 steps, 5 async envs batched per call, episodes counted until >= n finished) differs from
-  `openram.eval.libero`'s; the closed-loop parity uses their harness with our policy. A faithful preset needs a
-  batched multi-env mode in the shared eval: not added.
 - The tiny CPU test's overfit check is relaxed (lr 1e-3, 8 Euler steps, action error drop >= 30 %; it reaches ~40 %
   in 1500 steps): the head learns, but slower than StarVLA's QwenGR00T tiny head.
 - Training samples past an episode end (their loader never draws them) are edge-padded and masked out of the loss.
 
-## Recipe sketch for P (our config, not launched)
-From `nvidia/GR00T-N1.7-3B` (the public base; its processor has no `libero_sim` statistics: the converter must take
-them from the dataset, as their `override_pretraining_statistics`), per suite as their README: IPEC
-`libero_<suite>_no_noops_1.0.0_lerobot` (our v3.0 FFV1 copies; their goal-suite wrist-video patch for episode 82),
-20k steps, global batch 640 (8 A100 x 80 per step; or 4 x 160 as micro-batches: a different order of the bf16 gradient
-sums), AdamW lr 1e-4, wd 1e-5 (`hf_weight_decay`), cosine with 5 % warmup (`hf_warmup`), DeepSpeed clipping 1.0, bf16
-with float32 masters, VLM frozen (projectors + DiT + vlln + VL self-attention trained), state dropout 0.2 (processor
-and head), their augmentation, only full 16-step chunks (a dataset filter to add). Deviations to record: the released
-checkpoints came from internal code (16 GPUs x 64, 18k-26k steps, an internal base), so the README recipe is the
-target; judged against 97.65 / 97.5 / 98.45 / 94.35 under their eval protocol (their harness, 10 tasks x 20 episodes,
-5 envs).
+## P: recipe (`recipes/gr00t_libero.py`, `run/gr00t_libero.sh`; not launched)
+Their README fine-tune, one suite per run: from `nvidia/GR00T-N1.7-3B` (VLM frozen; projectors + DiT + vlln + VL
+self-attention trained, float32 masters, bf16, TF32), 20k steps x 640 (8 GPUs x 80; fewer GPUs: passes of 80), AdamW
+lr 1e-4, wd 1e-5 on transformers' groups (`hf_weight_decay`), cosine with 5 % warmup (`hf_warmup`), DeepSpeed clipping
+1.0, state dropout 0.2 and their augmentation (the processor's training mode), seed 42 on every rank, 4 workers, saves
+every 1,000 steps (last 5 kept). The base model's processor settings equal the released LIBERO checkpoints' (the
+fine-tune's overrides only touch color jitter / state dropout / model name, set alike; `from_pretrained` applies only its
+`override_keys`, so the base's `shortest_image_edge` 256 / `crop_fraction` 0.95 stay); the base has no `libero_sim`
+modality config or statistics: `convert_gr00t_checkpoint.LIBERO_SIM` (their `embodiment_configs`) and
+`ipec_statistics` (their `calculate_dataset_statistics` q01 / q99, sliced by examples/LIBERO/modality.json). Runs in
+envs/gr00t_ref (flash-attn) with `LD_LIBRARY_PATH` at the openram env's FFmpeg for torchcodec.
+
+**Data** (`openram.data.libero_ipec.LiberoIpecSuite`): the IPEC suite's v3.0 FFV1 copy, only the frames whose 16-step
+chunk lies inside the episode (their `get_effective_episode_length`). libero_goal: a separate copy,
+`libero_goal_no_noops_1.0.0_lerobot_gr00t_v30_ffv1`, converted from a view with their `patches/episode_000082.mp4` as
+episode 82's wrist video (no unreadable frames left; the StarVLA copy keeps the unpatched one). Not reproduced: their
+sample order (shards of 10 % of an episode's steps, a shard schedule, a 1,024-sample shuffle buffer per DataLoader
+worker): ours shuffles the same frames uniformly per epoch (the same marginal distribution).
+**Data parity** (`scripts/parity/gr00t_data.py`, 2026-12-06, CPU): their pipeline as `launch_finetune.py` builds it from
+the base model (`generate_stats` on a v2.1 view with modality.json and the patch, `FastShardedSingleStepDataset`,
+`FastShardedMixtureDataset` setting the merged statistics, the base processor with the fine-tune's overrides, training
+mode) vs ours, **DATA_PARITY_PASS on libero_10 and libero_goal**: the trainable frames identical (95,784 / 45,622, every
+(episode, step) of their shards), every key's q01 / q99 identical, and 64 / 64 items of their first shards give
+identical collated model inputs (ids, mask, pixels, grids, state, action, action mask, embodiment; Python / NumPy RNGs
+seeded per item). Episode 82's patched wrist video: all 129 frames of our copy identical to torchcodec's decode of
+their patch file.
+**Smoke run** (2026-12-06, 2 A100s, libero_10, 300 steps x 160 = passes of 80, the schedule over the 300 steps;
+runs/gr00t_smoke): the base checkpoint loads strictly; loss 1.234 (step 10) -> 1.07 (50) -> 0.26 (100) -> 0.20 (200)
+-> 0.13-0.16 (250-300); 26.7 GB peak per GPU, ~165 samples / s (~83 per GPU). The step-300 export runs through
+`scripts/eval_libero.py --model gr00t` (task 0, 5 episodes: 4 successes).
+**Cost** (from the smoke run's throughput, assuming linear scaling): 20k x 640 = 12.8M samples per suite, ~5.4 h on 8
+A100s (~43 GPU-hours), ~170 GPU-hours for the four suites; plus the eval (20 episodes x 10 tasks, ~15-25 min per suite
+on one GPU). Judged against 97.65 / 97.5 / 98.45 / 94.35 (the released checkpoints came from internal code: 16 GPUs x 64,
+18k-26k steps, an internal base, so the README recipe is the target).

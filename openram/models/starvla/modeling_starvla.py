@@ -466,8 +466,11 @@ class WanWorldModel(nn.Module):
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """video [B, 3, T, H, W] in [-1, 1], the UMT5 ids / mask [B, L] -> the last block's output [B, tokens, D].
-        The VAE posterior sample's noise: from `generator`, else (the reference) the video device's default generator."""
-        with torch.no_grad():
+        The VAE posterior sample's noise: from `generator`, else (the reference) the video device's default generator.
+        Training: the encoders under bf16 autocast, as the reference's training step runs its whole forward (its eval
+        runs them without; the posterior's `exp` then runs in float32, so do the latents)."""
+        autocast = torch.autocast(video.device.type, torch.bfloat16, enabled=self.training)
+        with torch.no_grad(), autocast:
             context = self.text_encoder(text_ids, text_mask)  # padded positions as encoded (no zeroing)
             # diffusers' Wan VAE encodes the first 1 + 4k frames and drops the rest (LIBERO: the wrist view)
             video = video[:, :, : 1 + 4 * ((video.shape[2] - 1) // 4)]
@@ -477,6 +480,7 @@ class WanWorldModel(nn.Module):
             # normalized as StarVLA does: the statistics cast to the latents' dtype, 1 / std computed in it
             mean, std = (torch.tensor(v).view(1, -1, 1, 1, 1).to(z.device, z.dtype) for v in (LATENT_MEAN, LATENT_STD))
             latents = (z - mean) * (1.0 / std)
+        latents = latents.to(self.dit.patch_embedding.weight.dtype)  # (autocast's cast of the patch embedding input)
         timestep = torch.zeros(len(latents), dtype=torch.long, device=latents.device)
         x, _, t_mod, context, rope, _ = self.dit.prepare(latents, timestep, context)
         for block in self.dit.blocks:

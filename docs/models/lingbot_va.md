@@ -151,42 +151,59 @@ reference only says "the official instructions"), for both sides.
    LIBERO-Long samples 42 / 32 / 120 / 29 / 478 / 70 = 60-85 latent frames each, init = the released LIBERO-Long
    transformer, `cfg_prob` 0, accumulation 1, RNGs seeded with 42 + rank on both sides): the reference `Trainer`
    (FSDP2 per attn1 / attn2 / ffn / block / model, checkpoint-wrapped blocks, fused AdamW, LambdaLR) vs
-   `openram.trainer.train` (FSDP2 per block, foreach AdamW, `hf_warmup` 10 steps, `min_lr_ratio` 1, clip 2.0,
-   float32 reduction, `cast_forward_inputs=False`).
-   - LR identical every step (0, 1e-6, 2e-6). **Losses identical** at steps 0 and 1: ours logs the mean over ranks,
-     which equals the mean of the reference's per-rank losses to all printed digits (step 0: video 0.0773206726,
-     action 0.0507682711; step 1: 0.0499437079 / 0.0874837488); so are all random draws (per-frame timesteps, noise,
-     the noisy-history coin, chunk / window sizes) and the FlexAttention forward.
-   - **Gradients not identical**: after the backward only 31 / 835 (rank 0) and 61 / 835 (rank 1) gradient shards
-     are bit-equal at step 0 (step 0 has lr 0, so the parameters stay identical: 839 / 839); the gradient norm
-     (sqrt of the ranks' local norms squared: 0.9199) matches, i.e. the differences are rounding-level. From step 1
-     the parameters differ (4 / 839 equal) and the step-2 action loss drifts (0.074547 vs 0.074494).
-   - Root cause not isolated yet. Candidates: a non-deterministic backward (FlexAttention's Triton backward or an
-     atomic accumulation: then the reference also differs from itself; `lingbot_train_refref` in the GPU queue reruns
-     the reference into `ref2` to check, `compare_refref.txt`), the FSDP unit layout (we shard per block, the
-     reference also per attn1 / attn2 / ffn: only the reduce-scatter grouping differs, elementwise in theory) and
-     fused vs foreach AdamW (only matters after a non-zero lr, i.e. not for step 0's gradients). **T is therefore not
-     reached**: losses match, gradients match only to rounding.
+   `openram.trainer.train` (FSDP2 per attention / FFN / block, `fused_adamw`, `hf_warmup` 10 steps, `min_lr_ratio` 1,
+   clip 2.0, float32 reduction, `cast_forward_inputs=False`).
+   - LR identical every step (0, 1e-6, 2e-6). Losses: ours logs the mean over ranks, which equals the mean of the
+     reference's per-rank losses to all printed digits (step 0: video 0.0773206726, action 0.0507682711); on one rank
+     they are bit-equal. So are all random draws (per-frame timesteps, noise, the noisy-history coin, chunk / window
+     sizes) and the FlexAttention forward.
+   - **PARITY_PASS** (2 GPUs, full model): every gradient shard (835 / 835 per rank) and every parameter shard after
+     the update (839 / 839 per rank) bit-identical at all 3 steps on both ranks. **1 GPU** (the 5B model's float32
+     masters + AdamW states do not fit one A100, so both sides keep the first 10 blocks: `torchrun --nproc-per-node 1
+     ... {ref,ours} --layers 10`, one GPU each): 295 / 295
+     gradients and 299 / 299 parameters identical at all 3 steps. The reference against itself (`ref2`) is also
+     bit-identical (the FlexAttention backward is deterministic).
+   - Found on the way (first run: losses equal, 31 / 835 gradients; bisected by which gradients matched: block 29, the
+     head and `scale_shift_table` did, every block below did not, so block 29's input gradient differed):
+     (a) **bf16 gradient accumulation order of q / k / v.** The reference shards `attn1`, `attn2` and `ffn` as FSDP2
+     units of their own and calls `attn1(h, h, h)`; FSDP2's pre-forward hook passes a unit's inputs through one
+     autograd function (`RegisterPostBackwardFunction`), so the three bf16 gradients of `h` are summed in argument
+     order, (dq + dk) + dv. Ours took `h` once and fed it to `to_q` / `to_k` / `to_v` directly: the engine summed
+     them in its execution order, another rounding. Fix: `Attention.forward(q, k, v)` with separate inputs, and the
+     reference's units (`_fsdp_modules = ("Attention", "FeedForward", "Block")`; `shard` now wraps children before
+     parents). The gradients are then identical; (b) **fused AdamW** (the reference's `fused=True`; ours was the
+     foreach kernel): the parameters after the first non-zero lr differed (4 / 839). `TrainingArguments.fused_adamw`;
+     (c) `load_release` replaced the meta VAE by a real one after `post_init` froze it, leaving it trainable (no
+     gradients, so no numeric effect; it was logged and kept fp32 masters): it is frozen now.
 
-## Full training run (P): recipe sketch, not launched
+## Full training run (P): recipe ready, not launched
 - Reference recipe (`va_libero_train_cfg.py`, `run_va_posttrain.sh` with NGPU=8): init `robbyant/lingbot-va-base`
-  (transformer only differs; ~10 GB to download), the released LIBERO-Long latent set (500 episodes, one sample per
-  episode segment), 5000 optimizer steps of 8 GPUs x 1 episode x 10 accumulation passes (global 80 episodes per
-  step, ~16 epochs), AdamW lr 1e-5 (10 warmup steps from 0, then constant), betas (0.9, 0.95), wd 0.1, clip 2.0,
-  `cfg_prob` 0.1 (needs `empty_emb.pt`, the empty prompt's UMT5 embedding, not in the release: computed with the
-  reference's `_get_t5_prompt_embeds("")`), noise augmentation p = 0.5, random chunk 1-4 / window 4-64. Judged
-  against: the released checkpoint's LIBERO-Long success (README 98.5; our closed-loop eval of it, below) and issue
-  #121's from-scratch reproduction (77.8).
-- Ours on 8 A100-80GB (FSDP2 over 8 ranks: float32 masters + AdamW states 80 GB in total = 10 GB / GPU; bf16 compute,
-  float32 reduction, per-block activation checkpointing as the reference; one episode of ~70 latent frames is ~5k
-  tokens per pass), the same global batch: 8 ranks x 10 passes of one episode. Cost estimate (not measured):
-  ~6 x 5.1e9 x 5e3 x 4/3 = 2e14 FLOPs per pass, ~1.5-2 s at 100-150 TFLOP/s, so ~15-20 s per step and ~1 day for
-  5000 steps on 8 GPUs (2 days on 4 with 20 passes).
-- Missing pieces before launching: (1) the trainer collates a step's samples into one tensor batch and splits it into
-  micro-batches, but the reference's samples are whole episodes of different lengths: the trainer needs per-sample
-  micro-batches (a list of per-pass input dicts) or the processor must pad, which changes the attention / loss
-  arithmetic; (2) the reference's AdamW is `fused=True` (ours: foreach), to be checked for bit-equality in T; (3) a
-  latent-dataset adapter (`dataset/lerobot_latent_dataset.py`: actions from the parquet frames at `frame_ids`, the
-  first latent frame's zero actions, quantile normalization and clip, 30-channel layout) as an openram dataset;
-  (4) `empty_emb.pt`.
+  (rev `68b7bc1`; only the transformer differs from the release: UMT5, VAE and tokenizer files have the same hashes),
+  the released LIBERO-Long latent set (500 episode segments), 5000 optimizer steps of 8 GPUs x 1 segment x 10
+  accumulation passes (global 80 per step: 400k segment passes, 800 epochs of the 500), AdamW (fused)
+  lr 1e-5 (10 warmup steps from 0, then constant), betas (0.9, 0.95), wd 0.1, clip 2.0, `cfg_prob` 0.1, noise
+  augmentation p = 0.5, random chunk 1-4 / window 4-64. Judged against: the release's LIBERO-Long success (README
+  98.5) and issue #121's from-scratch reproduction (77.8).
+- Ours: `recipes/lingbot_va_libero.py`, `run/lingbot_va_libero.sh` (train, then the 500-episode LIBERO-Long eval),
+  in envs/lingbot_ref. The settings of the training-step parity (T) plus: `load_release(release, transformer=base)`;
+  `LingBotLatentDataset` (`openram/models/lingbot_va/dataset_lingbot_va.py`, a port of `LatentLeRobotDataset`); the
+  processor's train mode returns one pass per segment (segments differ in length) and the trainer runs a step as
+  those passes, gradients reduced once (`train` accepts a list of per-pass input dicts from the processor); the empty
+  prompt's embedding computed at start on the GPU (bit-identical to transformers' UMT5 on the GPU, i.e. the reference
+  server's `_get_t5_prompt_embeds("")`; the `empty_emb.pt` the parity scripts use was computed on the CPU and differs
+  in its one non-zero row by up to 0.004). Deviations: the per-epoch shuffle (seed 42 over all ranks, as their
+  `DistributedSampler`) is dealt to ranks / passes in another order; our RNGs are seeded; saves every 1000 steps
+  (theirs 200).
+- **Data parity** (`scripts/parity/lingbot_va_data.py`, envs/lingbot_ref, <host>, 2026-12-06, **DATA_PARITY_PASS**):
+  the reference's `MultiLatentLeRobotDataset` (`libero_train` config, cfg_prob 0.1) vs ours on all 500 indices,
+  torch's RNG seeded alike before each item: **500 / 500 samples bit-identical** (bytes of latents, text embedding,
+  actions, action mask; also after each trainer's collation: their `default_collate` batch of one vs our pass), the
+  text dropped on 52 of them on both sides; the masked action channels are -0.0 in all 500 (the reference's
+  `x * mask` with x = -1), reproduced.
+- **Smoke run** (2 A100s, `runs/lbva_smoke`, full 5B model, the recipe with `batch_size=1` = a global batch of 2 instead
+  of 80, 300 steps): loss (video + action) per 50-step window 0.366, 0.292, 0.262, 0.262, 0.273, 0.257 (action 0.196
+  -> 0.119, video 0.170 -> 0.138); 58.5 GB peak per GPU; 1.06 segments / s on 2 GPUs (0.53 per GPU).
+- **Cost of the full run**: 400k segment passes at ~0.53 / s per A100 = ~210 A100-hours: **~26 h on 8 A100-80GB** (the
+  reference's layout; 10 passes per GPU per step, ~20 s per step), ~53 h on 4, ~105 h on 2; the full model fits 2 GPUs
+  (58.5 GB). Plus the LIBERO-Long eval, ~15 A100-hours (500 episodes, one GPU; less split over GPUs). Not launched.
 - Eval: `scripts/eval_libero.py --model lingbot_va --preset lingbot --suites libero_10` (500 episodes).

@@ -99,7 +99,7 @@ generate_samples_from_batch`, `modules/cosmos_sampler.py`)
   `sample_actions` (the RES sampler, `noise_seed` = the reference's per-call numpy noise), `forward` (the training loss,
   with the reference's random draws: epsilon `torch.randn` on the global CUDA RNG, then the hybrid sigma). Config
   switches for the reference's quirks: `noise_seed`, `vae_temporal_window`, `dit.rope_buffers_dtype`.
-- `CosmosPolicyProcessor` (inference only; training samples come from the reference dataset for now): the eval's image
+- `CosmosPolicyProcessor` (training: samples in the policy's input format, stacked; see T): the eval's image
   pipeline (flip, JPEG, PIL resize, center crop), proprio from `meta.robot_states`, T5 table lookup, float64
   action unnormalization. `convert_cosmos_policy_checkpoint.convert_release`: the release (every model key covered;
   dropped: training counters, the bf16 RoPE buffers, TE `_extra_state`) + the Wan2.1 VAE.
@@ -150,15 +150,38 @@ ones value-function samples), bf16 as its `LowPrecisionCallback`, the same RNG s
   dgamma over the backward kernel's CTA grid, fused-RoPE backward; probe `cosmos_policy_infer.py te`: 0 differences)
   and the grid's occupancy: `TE_RMSNORM_BWD_CTAS_PER_SM` = 12 on A100 (8 / 14 / 16 / 32 leave 1-5 q / k norm weight
   gradients one bf16 ulp off; the random-input probe `dgamma_probe` could not tell them apart).
-- Not done: the optimizer update. TE's `multi_tensor_adam_capturable_master` (fp32 masters of bf16 params) is
-  compiled with `--use_fast_math` (approximate division and square root, flush-to-zero): no float32 re-expression
-  matches it (`cosmos_policy_train.py adam`: 72 variants exact on step 1, none on steps 2-3); a bit-exact update needs
-  the same PTX approximations (e.g. Triton inline asm). Gradient clipping (`clip_grad_norm_` at 1.0 on the bf16
-  gradients after `nan_to_num`) and the LambdaLinear schedule are plain torch. The openram trainer would also need
-  options for both (it applies torch AdamW to fp32 gradients), so T is not yet run through `openram.trainer`.
+- **Optimizer, through our trainer, 1 and 2 GPUs** (`scripts/parity/cosmos_policy_train_multi.{sh,py}`, <host>,
+  2026-12-06, runs `cosmos_t1` / `cosmos_t2`, **TRAIN_PARITY_PASS** on both): the reference's step as its trainer runs
+  it (`training_step`, backward, `GradClip`: `nan_to_num` + `clip_grad_norm_` at 1.0 on the bf16 gradients, its TE 2.2
+  `FusedAdam` with master weights, lr 1e-4 constant (the schedule's peak), wd 0.1, betas 0.9 / 0.99; 2 GPUs: its FSDP2,
+  `net.fully_shard` + the DiT as root, as its model does with `fsdp_shard_size` 2) vs `openram.trainer.train` (FSDP2)
+  from the converted release, 3 steps x 3 reference samples per GPU (rank r's step s = batch 2s + r; a demo, a
+  successful and a failed rollout sample each), RNGs seeded per rank and step, the determinism settings above.
+  Every step, every rank: loss identical; gradient norm identical (1 GPU: 0.1611, 5.719, 4.063; 2 GPUs: 0.3633, 6.313,
+  3.734: clipping active from the second step on); **all 567 reduced gradients identical**; **all 567 float32 master weights
+  identical after every update**. What it took:
+  - The update: TE's `AdamCapturableMasterFunctor` (copied, adamw mode) compiled as TE compiles it (`--use_fast_math`,
+    nvcc 12.8, sm_80) in `openram/trainer/te_adam.py` (`TrainingArguments.te_adam`), JIT-built with
+    `torch.utils.cpp_extension` (needs nvcc and ninja: `pip install ninja` in envs/cosmos_parity / cosmos_ref). One
+    difference had to be forced: TE's binary does not contract `p - lr * update` into an FMA (its SASS: FMUL then
+    FADD; ours contracted it, 6 / 1M masters off at step 2), so the product is `__fmul_rn`. Probe on 1M + random
+    bf16 parameters, 5 steps, lr 1e-10 .. 1e-4: masters, exp_avg, exp_avg_sq identical to TE's FusedAdam at every
+    step (the `adam` float32 re-expressions above: none exact).
+  - Clipping: `torch_clipping` with `clip_dtype="bfloat16"` (torch's `clip_grad_norm_` on the gradients cast to bf16,
+    exact for bf16-reduced ones: bf16 per-tensor norms, coefficient and scaled gradients; on several ranks over the
+    FSDP2 shards, as its DTensor norms combine them).
+  - FSDP units as the reference's (`CosmosPolicy._fsdp_modules`: blocks, final layer, timestep MLP): with the DiT as
+    one unit, 2 GPUs gave 564 / 567 gradients (the timestep MLP and `t_embedding_norm`: the blocks' unit hooks change
+    the order the shared timestep embedding's gradients are summed in); the one-GPU reference has no FSDP, so the
+    1-GPU run sets no units. `cast_forward_inputs=False` (no mixed-precision policy there: units' float inputs, e.g.
+    the RoPE angles, are not cast). `_dtype()` reads a root-unit parameter (the final layer's is a sharded float32
+    master outside its unit's forward).
+  - `CosmosPolicyProcessor(mode="train")` stacks samples already in the policy's input format (the reference
+    dataset's); the dataset pipeline itself is not ported.
+- Not covered: the LambdaLinear schedule (plain Python, constant lr here) and the reference's data pipeline.
 
-**Where T stopped**: one training step's forward and backward bit-identical (under the determinism settings above);
-the parameter update (fast-math TE Adam, bf16-gradient clipping) and running it through the openram trainer remain.
+**T status**: training steps bit-identical through `openram.trainer` on 1 and 2 GPUs, optimizer included (under the
+determinism settings above).
 
 ## Full training run (P): recipe sketch, not launched
 Reference: 64 H100 x batch 30 = 1920, 40k steps (~48 h), FusedAdam lr 1e-4, LambdaLinear (warm-up 1k, to 0.3 at 30k,
@@ -169,5 +192,6 @@ same lr and schedule in steps (deviation: no lr rescaling for the smaller batch)
 their protocol (3 seeds 195 / 196 / 197, 50 trials). Blockers / work before launching: (1) access to
 `nvidia/Cosmos-Predict2-2B-Video2World` (gated; request it on the Hub) for the init; (2) the training data pipeline in
 openram (the LIBERO-Cosmos-Policy hdf5 demos + lazily loaded rollouts, 50 / 50 demo / rollout and world-model /
-value-function sampling, MC returns, the "stronger" image augmentation; the processor's `train` mode raises for now);
-(3) for a faithful optimizer, the T items above (otherwise torch AdamW on fp32 masters: a recorded deviation).
+value-function sampling, MC returns, the "stronger" image augmentation; the processor's `train` mode only stacks
+ready samples); (3) the recipe's trainer settings from T: `te_adam`, `torch_clipping` + `clip_dtype="bfloat16"`,
+`cast_forward_inputs=False`, wd 0.1, betas 0.9 / 0.99, and the LambdaLinear schedule (not in our trainer yet).

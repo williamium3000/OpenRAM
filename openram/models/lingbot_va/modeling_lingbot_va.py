@@ -196,12 +196,15 @@ class Attention(nn.Module):
         self.to_out = nn.ModuleList([nn.Linear(dim, dim)])
         self.norm_q, self.norm_k = nn.RMSNorm(dim, eps=eps), nn.RMSNorm(dim, eps=eps)
 
-    def forward(self, x, context, freqs=None, cache: LayerKVCache | None = None, update_cache: int = 0, attn=sdpa):
+    def forward(self, q, k, v, freqs=None, cache: LayerKVCache | None = None, update_cache: int = 0, attn=sdpa):
         """`cache` (self-attention at inference): the new K/V are written to it and attention runs over all its valid
-        entries; `update_cache` 0 frees them again, 1 keeps them as predicted, 2 as observed."""
-        q = self.norm_q(self.to_q(x)).unflatten(2, (self.heads, -1))
-        k = self.norm_k(self.to_k(context)).unflatten(2, (self.heads, -1))
-        v = self.to_v(context).unflatten(2, (self.heads, -1))
+        entries; `update_cache` 0 frees them again, 1 keeps them as predicted, 2 as observed. q / k / v are separate
+        inputs (the same tensor in self-attention), as the reference: as an FSDP unit's inputs, their gradients are
+        summed in argument order (bf16: the order decides the rounding)."""
+        q, k, v = self.to_q(q), self.to_k(k), self.to_v(v)
+        q = self.norm_q(q).unflatten(2, (self.heads, -1))
+        k = self.norm_k(k).unflatten(2, (self.heads, -1))
+        v = v.unflatten(2, (self.heads, -1))
         if freqs is not None:
             q, k = apply_rope(q, freqs), apply_rope(k, freqs)
         slots = None
@@ -247,9 +250,9 @@ class Block(nn.Module):
         mods = (self.scale_shift_table[None] + t_proj.float()).permute(0, 2, 1, 3).chunk(6, dim=1)
         shift_msa, scale_msa, gate_msa, c_shift, c_scale, c_gate = (m.squeeze(1) for m in mods)
         h = (fp32_layer_norm(x, None, None, self.eps) * (1.0 + scale_msa) + shift_msa).type_as(x)
-        x = (x.float() + self.attn1(h, h, freqs, cache, update_cache, self_attn) * gate_msa).type_as(x)
+        x = (x.float() + self.attn1(h, h, h, freqs, cache, update_cache, self_attn) * gate_msa).type_as(x)
         h = fp32_layer_norm(x, self.norm2.weight, self.norm2.bias, self.eps).type_as(x)
-        x = x + self.attn2(h, text, attn=cross_attn)
+        x = x + self.attn2(h, text, text, attn=cross_attn)
         h = (fp32_layer_norm(x, None, None, self.eps) * (1.0 + c_scale) + c_shift).type_as(x)
         return (x.float() + self.ffn(h).float() * c_gate).type_as(x)
 
@@ -464,7 +467,7 @@ class LingBotVAPolicy(PreTrainedPolicy):
     config_class = LingBotVAConfig
     config: LingBotVAConfig
     default_capabilities: ClassVar[PolicyCapabilities] = PolicyCapabilities(stateful=True, supports_language=True)
-    _fsdp_modules = ("Block",)  # the reference shards each block (and its attention / FFN modules) separately
+    _fsdp_modules = ("Attention", "FeedForward", "Block")  # the reference's units: attn1 / attn2 / ffn, each block
 
     def __init__(self, config: LingBotVAConfig):
         super().__init__(config)

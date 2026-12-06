@@ -38,6 +38,7 @@ from openram.modeling_utils import PreTrainedPolicy
 from openram.processing_utils import PolicyProcessor
 from openram.trainer.checkpoint import export_policy, latest_checkpoint, load_checkpoint, prune, save_checkpoint
 from openram.trainer.sampler import ResumableSampler
+from openram.trainer.te_adam import TEFusedAdam
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -52,6 +53,8 @@ class TrainingArguments:
     # rest: `lr`), all scaled by the same schedule (StarVLA's per-module learning rates)
     betas: tuple[float, float] = (0.9, 0.999)
     weight_decay: float = 0.0  # AdamW, on every trainable parameter
+    fused_adamw: bool = False  # torch's fused AdamW kernel (LingBot-VA's reference) instead of the foreach one
+    te_adam: bool = False  # Transformer Engine 2.2's FusedAdam update instead (Cosmos Policy's reference)
     hf_weight_decay: bool = False  # instead transformers' Trainer groups: decayed ones, then the undecayed (LayerNorm
     # parameters and names with bias / layernorm / rmsnorm / norm), per lr group
     warmup_ratio: float = 0.0  # linear warmup from lr / warmup_steps over int(total_steps * warmup_ratio) steps,
@@ -66,6 +69,7 @@ class TrainingArguments:
     deepspeed_clipping: bool = False  # DeepSpeed ZeRO-1/2's norm and scale (`clip_grad_norm_deepspeed`)
     torch_clipping: bool = False  # `torch.nn.utils.clip_grad_norm_`'s arithmetic over the full gradients in parameter
     # order (a plain / DDP reference: per-tensor norms in each gradient's dtype, bf16 ones rounded)
+    clip_dtype: str | None = None  # torch_clipping in this dtype: a reference with bf16 gradients (Cosmos Policy)
     param_dtype: str = "bfloat16"  # compute dtype
     reduce_dtype: str | None = None  # dtype gradients are reduced across ranks in (None: param_dtype)
     round_master_weights: bool = True  # fp32 masters from the param_dtype-rounded weights (DeepSpeed); False: from the
@@ -166,7 +170,7 @@ def shard(
     )
     # `ignored_params` only when needed: torch 2.6 (StarVLA's reference stack, for bit parity) does not have it
     ignore = lambda s: {"ignored_params": s} if s else {}  # noqa: E731
-    for module in policy.modules():
+    for module in reversed(list(policy.modules())):  # (nested units: children first)
         if type(module).__name__ in policy._fsdp_modules:
             fully_shard(module, mesh=mesh, mp_policy=mp, **ignore(keep_fp32))
     fully_shard(policy, mesh=mesh, mp_policy=mp, **ignore(frozen | keep_fp32))
@@ -205,14 +209,22 @@ def clip_grad_norm(
     return total
 
 
-def clip_grad_norm_torch(params: list[torch.nn.Parameter], max_norm: float) -> torch.Tensor:
+def clip_grad_norm_torch(
+    params: list[torch.nn.Parameter], max_norm: float, dtype: torch.dtype | None = None
+) -> torch.Tensor:
     """`torch.nn.utils.clip_grad_norm_`'s arithmetic on the full (reduced) gradients in parameter order, as a DDP
-    reference computes it: sharded gradients are gathered for the norm, then each rank scales its shards."""
+    reference computes it: sharded gradients are gathered for the norm, then each rank scales its shards. `dtype`: as
+    a reference whose gradients are in that dtype (norms, coefficient and scaled values rounded to it) and, on several
+    ranks, FSDP2 shards like ours (DTensor norms: per-shard norms combined across the ranks in that dtype)."""
     grads = [p.grad for p in params if p.grad is not None]
-    total = torch.nn.utils.get_total_norm([g.full_tensor() if isinstance(g, DTensor) else g for g in grads])
+    sharded = dtype is not None and dist.get_world_size() > 1
+    full = [g.full_tensor() if isinstance(g, DTensor) and not sharded else g for g in grads]
+    total = torch.nn.utils.get_total_norm([g.to(dtype or g.dtype) for g in full])
+    total = total.full_tensor() if isinstance(total, DTensor) else total
     coef = torch.clamp(max_norm / (total + 1e-6), max=1.0)  # torch's _clip_grads_with_norm_
     for g in grads:
-        (g.to_local() if isinstance(g, DTensor) else g).mul_(coef)
+        local = g.to_local() if isinstance(g, DTensor) else g
+        local.copy_(local.to(dtype or local.dtype) * coef)
     return total
 
 
@@ -311,7 +323,13 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
                     )
                     delays += [delay] if g else []
     base_lrs = [g["lr"] for g in groups]
-    optimizer = torch.optim.AdamW(groups, lr=args.lr, betas=args.betas, weight_decay=args.weight_decay)
+    optimizer = (
+        TEFusedAdam(groups, lr=args.lr, betas=args.betas, weight_decay=args.weight_decay)
+        if args.te_adam
+        else torch.optim.AdamW(
+            groups, lr=args.lr, betas=args.betas, weight_decay=args.weight_decay, fused=args.fused_adamw or None
+        )
+    )
     # EMA of the fp32 weights (sharded like them), from the initial weights, updated after every optimizer step
     ema = {names[p]: p.detach().clone() for p in params} if args.ema_decay is not None else None
     _seed(args.seed + rank if args.seed_per_rank else args.seed)
@@ -367,17 +385,23 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
             for group, base_lr, delay in zip(optimizer.param_groups, base_lrs, delays, strict=True):
                 group["lr"] = base_lr * mult if step >= delay else 0.0
             losses = 0.0  # mean over micro-batches of [loss, *loss_dict], for logging
-            for i, values in enumerate(zip(*(v.chunk(args.micro_batches) for v in batch.values()), strict=True)):
-                last = i == args.micro_batches - 1  # reduce-scatter and reshard once per step
+            # a processor may return the passes itself (a list of input dicts: samples of different shapes)
+            passes = batch if isinstance(batch, list) else [
+                dict(zip(batch, values, strict=True))
+                for values in zip(*(v.chunk(args.micro_batches) for v in batch.values()), strict=True)
+            ]  # fmt: skip
+            for i, inputs in enumerate(passes):
+                last = i == len(passes) - 1  # reduce-scatter and reshard once per step
                 sharded.set_requires_gradient_sync(last)
                 sharded.set_reshard_after_backward(last, recurse=False)  # `_fsdp_modules` units: after each pass
                 with torch.autocast(device.type, dtype=autocast or dtype, enabled=autocast is not None):
-                    output = policy(**{k: v.to(device, non_blocking=True) for k, v in zip(batch, values, strict=True)})
-                    (output.loss / args.micro_batches).backward()
-                losses += torch.stack([output.loss.detach(), *output.loss_dict.values()]) / args.micro_batches
+                    output = policy(**{k: v.to(device, non_blocking=True) for k, v in inputs.items()})
+                    (output.loss / len(passes)).backward()
+                losses += torch.stack([output.loss.detach(), *output.loss_dict.values()]) / len(passes)
             reduce_replicated(replicated)
             if args.torch_clipping:
-                grad_norm = clip_grad_norm_torch(params, args.max_grad_norm)
+                clip_dtype = getattr(torch, args.clip_dtype) if args.clip_dtype else None
+                grad_norm = clip_grad_norm_torch(params, args.max_grad_norm, clip_dtype)
             elif args.deepspeed_clipping:
                 grad_norm = clip_grad_norm_deepspeed([g["params"] for g in optimizer.param_groups], args.max_grad_norm)
             else:

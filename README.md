@@ -22,11 +22,11 @@ trainer; R = trained from scratch with OpenRAM (success %, the reference's proto
 | VLA-0 | LIBERO | ✓ | ✓ | training | `docs/models/vla0.md` |
 | SimVLA | LIBERO | ✓ | ✓ | training | `docs/models/simvla.md` |
 | SmolVLA | LIBERO | ✓ | ✓ | 73.75 (released: 68.5, same harness) | on `main` |
-| StarVLA WanOFT (Wan2.2-5B) | LIBERO | ✓ (93.25 both sides) | | – | `docs/models/starvla.md` |
-| GR00T N1.7 | LIBERO | ✓ | ✓ (1 GPU) | not run | `docs/models/gr00t.md` |
-| Cosmos Policy | LIBERO | ✓ | forward + backward ✓ (deterministic); optimizer open | not run | `docs/models/cosmos_policy.md` |
-| LingBot-VA | LIBERO-Long | ✓ | loss ✓, gradients open | not run | `docs/models/lingbot_va.md` |
-| DreamZero | DROID (open loop; sim needs Isaac Sim) | ✓ | ✓ (deterministic, cut model) | – | `docs/models/dreamzero.md` |
+| StarVLA WanOFT (Wan2.2-5B) | LIBERO | ✓ (93.25 both sides) | ✓ (1 GPU, cut DiT) | – | `docs/models/starvla.md` |
+| GR00T N1.7 | LIBERO | ✓ | ✓ (1 + 2 GPUs) | not run | `docs/models/gr00t.md` |
+| Cosmos Policy | LIBERO | ✓ | ✓ (our trainer, 1 + 2 GPUs, optimizer included; deterministic) | not run | `docs/models/cosmos_policy.md` |
+| LingBot-VA | LIBERO-Long | ✓ | ✓ (2 GPUs; 1 GPU on 10 blocks; data per-bit) | not run (recipe + smoke ready; ~26 h on 8 A100) | `docs/models/lingbot_va.md` |
+| DreamZero | DROID (open loop; sim needs Isaac Sim) | ✓ | ✓ (our trainer, 2 GPUs; deterministic, cut model) | – | `docs/models/dreamzero.md` |
 
 ```bash
 uv sync --extra dev

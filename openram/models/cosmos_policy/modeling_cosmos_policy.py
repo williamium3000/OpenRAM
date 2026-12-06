@@ -75,6 +75,9 @@ class CosmosPolicy(PreTrainedPolicy):
     config_class = CosmosPolicyConfig
     config: CosmosPolicyConfig
     default_capabilities = PolicyCapabilities(outputs_value=True, supports_language=True)
+    # the reference's FSDP units (`MiniTrainDIT.fully_shard`: blocks, final layer, timestep MLP): on several GPUs their
+    # hooks fix the order in which the shared timestep embedding's gradients are summed (one GPU: no FSDP there)
+    _fsdp_modules = ("Block", "FinalLayer", "TimestepEmbedding")
 
     def __init__(self, config: CosmosPolicyConfig):
         super().__init__(config)
@@ -86,7 +89,7 @@ class CosmosPolicy(PreTrainedPolicy):
         return ["vae"]
 
     def _dtype(self) -> torch.dtype:
-        return self.net.final_layer.linear.weight.dtype
+        return self.net.t_embedding_norm.weight.dtype  # (a root-unit parameter: gathered in the compute dtype)
 
     @torch.no_grad()
     def encode_video(self, video: torch.Tensor, eval_layout: bool = False) -> torch.Tensor:

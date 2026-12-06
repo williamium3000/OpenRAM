@@ -104,3 +104,16 @@ def test_draws_index_the_kept_frames_and_images_are_keyframes(monkeypatch):
         start = starts[suite]
         key = start + 2 * ((frame - start) // 2)
         assert mix[i] == {"frame": frame, "frame_index": frame - start, "cam": f"image of {key}"}
+
+
+def test_gr00t_suite_keeps_only_full_chunks(monkeypatch):
+    """Isaac-GR00T's `get_effective_episode_length`: an episode of length L gives its first L - horizon + 1 frames."""
+
+    class Data:
+        def __init__(self, root, indices):
+            self.ep_from, self.ep_to = torch.tensor([0, 20, 23]), torch.tensor([20, 23, 40])  # lengths 20, 3, 17
+
+    monkeypatch.setattr(libero_ipec, "LeRobotDataset", Data)
+    req = DataRequirements(fps=None, obs_offsets=(0,), action_horizon=16, camera_roles=("image",), needs_language=True)
+    suite = libero_ipec.LiberoIpecSuite("x", req)
+    assert suite.frames.tolist() == [0, 1, 2, 3, 4, 23, 24]

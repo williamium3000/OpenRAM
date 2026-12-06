@@ -83,7 +83,7 @@ Status columns: E = eval per-bit, T = training per-bit, P = performance reproduc
 | StarVLA framework | Our preset | Released checkpoint | Reported | E | T | P |
 |---|---|---|---|---|---|---|
 | CosmoPredict2GR00T | Cosmos-Predict2-2B · block hook · gr00t | `StarVLA/WM4A-CosmoPredict-GR00T-LIBERO-4in1` (50k) | 94.7 (3 suites; libero_10 incomplete) | | | |
-| WanOFT | Wan2.2-TI2V-5B · block hook · oft | `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1` (60k) | 91.6 | ✓ (93.25 both sides) | | |
+| WanOFT | Wan2.2-TI2V-5B · block hook · oft | `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1` (60k) | 91.6 | ✓ (93.25 both sides) | ✓ (1 GPU 4 steps, DiT cut to 4 blocks) | |
 | CosmoPredict2OFT / PI | Cosmos · oft / layerwise_fm | – (tech report 95.8 / 95.5 @30k) | 95.8 / 95.5 | – | | |
 | WanGR00T / WanPI | Wan · gr00t / layerwise_fm | – (`StarVLA/Wan2.2-5B-PI-SIMPLE` is from starVLA-WBC) | – | – | | |
 | ACT (VM4A) | none · ACT (LeRobot ≤0.3 API, chunk 50) | – | original ACT paper | – | | |
@@ -321,7 +321,14 @@ starvla_parity with `envs/diffusers_0.37.1` (`pip install --no-deps --target`) f
   float32; out: the client's un-normalization (as QwenOFT).
 - Converter: `WAN_NAMES` (transformers' UMT5, diffusers' DiT and VAE -> ours; the tied `encoder.embed_tokens`
   dropped), the config checked against the Diffusers folder's component configs; `load_processor` takes
-  `tokenizer/tokenizer.json` there. Training start (`init_policy`): not ported (T is not started).
+  `tokenizer/tokenizer.json` there. Training start (`init_policy`): the Diffusers folder's UMT5, DiT and VAE
+  (`load_wan`, as `from_pretrained(torch_dtype=torch.bfloat16)`), a fresh head and `query_proj`.
+- Training: their `_train_step` runs the whole forward under bf16 autocast, the UMT5 / VAE encoding included (their
+  eval does not): the posterior's `exp` (an autocast float32 op) makes the sampled latents and their normalization
+  float32 (`1 / std` too), the patch embedding casts them to bf16. `WanWorldModel` runs its encoders under bf16 autocast
+  in training mode and casts the latents to the DiT's dtype. Optimizer groups: `action_model` (lr 1e-4) and `base`
+  (2.5e-5: the DiT and `action_query_proj`; the config's `qwen_vl_interface` names no module and is skipped) =
+  `lr=2.5e-5, lr_groups={"head": 1e-4}`.
 
 ## Parity results (<host>, `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1`)
 1. **Open loop** (`scripts/parity/starvla_wan.py`, envs/starvla_parity + diffusers 0.37.1, one A100): the reference's
@@ -340,6 +347,19 @@ starvla_parity with `envs/diffusers_0.37.1` (`pip install --no-deps --target`) f
    500, 429 / 500 = 85.8%**. All four suites: **41291 / 41291 calls identical, 2000 / 2000 episodes same outcome,
    1865 / 2000 = 93.25% on both sides** (card at 60k: 87.4 / 95.4 / 97.8 / 86.0, 91.6; the card's runs are unseeded,
    and its eval is the same protocol: the VAE sample's noise differs per run).
+   Re-run after the method rename (2026-12-05): 43 / 43 intermediates and the actions identical on all 4 observations
+   (PARITY_PASS).
+3. **Training steps, one GPU** (`scripts/parity/starvla_wan_train.{sh,py}`, <host>, 2026-12-05, **TRAIN_PARITY_PASS**):
+   the reference's own step (36f7c19 `train_starvla.py`: `build_framework`, `setup_optimizer_and_scheduler`,
+   `prepare_training` = accelerate + DeepSpeed 0.16.9 ZeRO-2 bf16, `_train_step`; diffusers 0.37.1) vs
+   `openram.trainer.train` from `init_policy`, on Wan2.2-TI2V-5B-Diffusers with the DiT cut to 4 blocks (the full DiT's
+   ZeRO-2 state does not fit one GPU; UMT5, VAE, data and recipe real), their LIBERO mixture's first 16 samples (batch
+   4, 4 steps), their initial head and `action_query_proj`, the released optimizer with warmup 2 of 8 steps, the
+   default CUDA generator seeded alike per step (the VAE sample), deterministic kernels. Every step: the DiT's latents
+   and text context, targets, predictions, loss, gradient norm and **all 138 gradients identical**; after 4 steps **all
+   141 float32 masters identical** (the DiT's unused output layer: no gradient). Losses 0.525992, 0.488562, 2.457524,
+   2.833196; grad norms 14.3753, 14.5200, 17.4046, 17.6183 (clipped to 1.0). Ours runs on torch 2.6 (their stack),
+   whose `fully_shard` has no `ignored_params`: the script detaches the frozen UMT5 / VAE while the policy is sharded.
 
 ## Training-parity checklist (from the independent review, 2026-11-27; before T is claimed)
 - Done: PIL bicubic training resize, float16-rounded targets, "first_last" padding (in the processor; the step check
@@ -358,6 +378,8 @@ starvla_parity with `envs/diffusers_0.37.1` (`pip install --no-deps --target`) f
   differs between processes: the initial heads of 5 reference processes all differ; ours seeded), their checkpoints
   = the bf16 rounding of the masters.
 - Left: the full run (`recipes/starvla_libero.py`: 80k-step schedule, 8 x 16; eval the 50k and 80k exports).
+- WanOFT: one GPU, 4 steps (WanOFT parity result 3); multi-GPU and the data layer are shared with QwenOFT (results 4,
+  5).
 
 ## Plan
 0. (this doc) Inventory and acceptance table. Next: `envs/starvla_ref` per needed revision on <host> (transformers /

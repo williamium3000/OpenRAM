@@ -112,6 +112,30 @@ def test_micro_batches_match_the_full_batch(tmp_path):
         torch.testing.assert_close(runs[2][1][k], v)
 
 
+class _PassesProcessor(ToyProcessor):
+    """Returns the passes itself: one input dict per sample (as for samples of different shapes)."""
+
+    def __call__(self, samples, mode):
+        return [super(_PassesProcessor, self).__call__([s], mode) for s in samples]
+
+
+def test_processor_passes_match_micro_batches(tmp_path):
+    """A processor returning one input dict per sample = `micro_batches` = batch size."""
+    runs = {}
+    for name in ("micro", "passes"):
+        args, policy, processor, data = toy_recipe.recipe(
+            str(tmp_path / name), max_steps=4, micro_batches=4 if name == "micro" else 1
+        )
+        if name == "passes":
+            processor = _PassesProcessor(processor.config, processor.stats)
+        policy = _NoiselessToy(policy.config)
+        train(args, policy, processor, data)
+        runs[name] = (_metrics(tmp_path / name), _full_state(policy))
+    assert [m["loss"] for m in runs["micro"][0]] == [m["loss"] for m in runs["passes"][0]]
+    for k, v in runs["micro"][1].items():
+        assert torch.equal(runs["passes"][1][k], v), k
+
+
 class _DrawingProcessor(ToyProcessor):
     """A processor drawing random numbers, as an augmentation does (in the dataloader workers)."""
 

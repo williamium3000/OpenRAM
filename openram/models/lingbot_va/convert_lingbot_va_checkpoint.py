@@ -57,11 +57,14 @@ def rename(key: str) -> str | None:
     return key
 
 
-def release_state_dict(release: str | Path) -> dict[str, torch.Tensor]:
-    """Every tensor of the release's transformer / VAE / text encoder, in `LingBotVAPolicy` names, as stored."""
+def release_state_dict(release: str | Path, transformer: str | Path | None = None) -> dict[str, torch.Tensor]:
+    """Every tensor of the release's transformer / VAE / text encoder, in `LingBotVAPolicy` names, as stored.
+    `transformer`: the transformer of another folder instead (`robbyant/lingbot-va-base`, the post-training init: its
+    UMT5, VAE and tokenizer are the release's files)."""
     out = {}
     for component in ("transformer", "vae", "text_encoder"):
-        for f in sorted((Path(release) / component).glob("*.safetensors")):
+        folder = Path(transformer if component == "transformer" and transformer is not None else release)
+        for f in sorted((folder / component).glob("*.safetensors")):
             for k, v in load_file(f).items():
                 name = rename(f"{component}.{k}")
                 if name is not None:
@@ -69,13 +72,16 @@ def release_state_dict(release: str | Path) -> dict[str, torch.Tensor]:
     return out
 
 
-def load_release(release: str | Path, config: LingBotVAConfig | None = None) -> LingBotVAPolicy:
-    """`LingBotVAPolicy` with the release's weights (strict)."""
+def load_release(
+    release: str | Path, config: LingBotVAConfig | None = None, transformer: str | Path | None = None
+) -> LingBotVAPolicy:
+    """`LingBotVAPolicy` with the release's weights (strict; `transformer`: see `release_state_dict`)."""
     config = config or LingBotVAConfig()
     with torch.device("meta"):
         policy = LingBotVAPolicy(config)
-    policy.vae = WanVAE(config.vae_dim, config.vae_dec_dim)  # real: its latent mean / std buffers are not in the files
-    policy.load_state_dict(release_state_dict(release), strict=True, assign=True)
+    # real: its latent mean / std buffers are not in the files; frozen as `post_init` froze the meta one
+    policy.vae = WanVAE(config.vae_dim, config.vae_dec_dim).requires_grad_(False)
+    policy.load_state_dict(release_state_dict(release, transformer), strict=True, assign=True)
     return policy
 
 

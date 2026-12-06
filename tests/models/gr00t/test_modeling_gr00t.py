@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,7 +15,7 @@ from tokenizers import Tokenizer
 from openram.models.backbone.qwen3_vl import Qwen3VLConfig, Qwen3VLTextConfig, Qwen3VLTokenIds, Qwen3VLVisionConfig
 from openram.models.gr00t import Gr00tConfig, Gr00tPolicy, Gr00tProcessor
 from openram.models.gr00t.configuration_gr00t import Gr00tHeadConfig
-from openram.models.gr00t.convert_gr00t_checkpoint import rename
+from openram.models.gr00t.convert_gr00t_checkpoint import ipec_statistics, rename
 from openram.models.gr00t.modeling_gr00t import Attention
 from openram.models.gr00t.processing_gr00t import center_crop, smallest_max_size
 from tests.models.vla0.tiny import TASKS, tiny_tokenizer
@@ -179,3 +180,11 @@ def test_rename():
     assert rename("action_head.model.transformer_blocks.0.attn1.to_out.0.weight") == (
         "head.model.transformer_blocks.0.attn1.to_out.0.weight"
     )
+
+
+def test_ipec_statistics_are_numpy_quantiles_sliced_per_key():
+    state, action = torch.randn(101, 8), torch.randn(101, 7)
+    stats = ipec_statistics(SimpleNamespace(columns={"observation.state": state, "action": action}))  # type: ignore[arg-type]
+    q99 = np.quantile(state.numpy(), 0.99, axis=0).tolist()
+    assert stats["state"]["gripper"]["q99"] == q99[6:8] and stats["state"]["x"]["q99"] == q99[:1]
+    assert stats["action"]["gripper"]["q01"] == np.quantile(action.numpy(), 0.01, axis=0).tolist()[6:7]

@@ -25,6 +25,7 @@ GATE_PASS or GATE_FAIL.
 """
 
 import contextlib
+import datetime
 import hashlib
 import os
 import random
@@ -69,7 +70,8 @@ def setup() -> tuple[int, int, torch.device]:
     torch.use_deterministic_algorithms(True)
     rank, local = int(os.environ["RANK"]), int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local)
-    dist.init_process_group("nccl")
+    # rank 0's step-1 gradient checks run alone and take longer than NCCL's default 10 min (the others wait)
+    dist.init_process_group("nccl", timeout=datetime.timedelta(hours=2))
     return rank, dist.get_world_size(), torch.device("cuda", local)
 
 

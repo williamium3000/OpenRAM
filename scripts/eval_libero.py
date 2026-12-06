@@ -46,6 +46,13 @@ generator per episode), float32; simulator in envs/simvla_libero, policy in envs
   CUDA_VISIBLE_DEVICES=0 OPENRAM_ROOT=~/openram PYTHONPATH=. ~/openram/envs/simvla_ref/bin/python scripts/eval_libero.py \
       --model simvla --preset simvla --ckpt ~/openram/models/YuankaiLuo/SimVLA-LIBERO \
       --base-vlm ~/openram/models/HuggingFaceTB/SmolVLM-500M-Instruct --run-dir ~/openram/runs/<exp>
+`--model gr00t` evaluates a released `nvidia/GR00T-N1.7-LIBERO/<suite>` checkpoint (`--base-vlm` = the Cosmos-Reason2-2B
+folder) or our export with GR00T's own eval (`openram.eval.gr00t_libero`: their env side in-process, 5 async envs
+batched per call, 8 of 16 actions per call, 720 steps, no init states; seeded with --seed, default 0; 10 episodes per
+task as their README), bf16, everything in envs/gr00t_ref (their package and LIBERO; docs/models/gr00t.md):
+  CUDA_VISIBLE_DEVICES=0 OPENRAM_ROOT=~/openram PYTHONPATH=. ~/openram/envs/gr00t_ref/bin/sim-python scripts/eval_libero.py \
+      --model gr00t --ckpt ~/openram/models/nvidia/GR00T-N1.7-LIBERO/libero_10 --suites libero_10 \
+      --base-vlm ~/openram/models/nvidia/Cosmos-Reason2-2B --run-dir ~/openram/runs/<exp>
 """
 
 from __future__ import annotations
@@ -59,7 +66,7 @@ from typing import Any
 
 import torch
 
-from openram.eval import libero
+from openram.eval import gr00t_libero, libero
 from openram.models.backbone.wan.vae import WanVAE
 from openram.models.fast_wam.configuration_fast_wam import FastWAMConfig
 from openram.models.fast_wam.convert_fast_wam_checkpoint import released_norm_stats, released_policy_state_dict
@@ -298,6 +305,21 @@ def load_lingbot_va(ckpt: str) -> tuple[Any, Any, dict]:
     return policy.to("cuda").eval(), processor, params
 
 
+def load_gr00t(ckpt: str, base_vlm: str | None) -> tuple[Any, Any, dict]:
+    """A released GR00T N1.7 checkpoint (with the base VLM folder) or our export, bf16 as stored."""
+    from openram.models.auto import AutoPolicy, AutoProcessor
+    from openram.models.gr00t.convert_gr00t_checkpoint import load_policy, load_processor
+
+    if (Path(ckpt) / "embodiment_id.json").is_file():
+        if base_vlm is None:
+            raise ValueError("a released GR00T checkpoint needs --base-vlm")
+        policy, processor = load_policy(ckpt, base_vlm), load_processor(ckpt, base_vlm)
+    else:
+        policy, processor = AutoPolicy.from_pretrained(ckpt), AutoProcessor.from_pretrained(ckpt)
+    params = {"ckpt": ckpt, "policy": "gr00t", "dtype": "bfloat16", "torch": torch.__version__}
+    return policy.to_dtype(torch.bfloat16).to("cuda").eval(), processor, params
+
+
 def libero_plus_tasks() -> dict[tuple[str, int], str]:
     path = f"{os.environ['OPENRAM_ROOT']}/third_party/LIBERO-plus/libero/libero/benchmark/task_classification.json"
     return libero.libero_plus_tasks(json.loads(Path(path).read_text()))
@@ -330,12 +352,14 @@ def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--model",
-        choices=["fast_wam", "image_wam", "pi05", "vla0", "starvla", "smolvla", "simvla", "lingbot_va"],
+        choices=["fast_wam", "image_wam", "pi05", "vla0", "starvla", "smolvla", "simvla", "lingbot_va", "gr00t"],
         required=True,
     )
     ap.add_argument("--ckpt", required=True, help="a released .pt, or our trainer's policy/step_* export")
     ap.add_argument("--sigma-shift", type=float, help="fast_wam: 1.0 for optional_idm, 5.0 for uncond")
-    ap.add_argument("--base-vlm", help="starvla / smolvla / simvla: the base VLM folder of a released checkpoint")
+    ap.add_argument(
+        "--base-vlm", help="starvla / smolvla / simvla / gr00t: the base VLM folder of a released checkpoint"
+    )
     ap.add_argument("--fast-tokenizer", help="starvla: a released QwenFast run's FAST tokenizer folder")
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--suites", nargs="+", default=["libero_spatial", "libero_object", "libero_goal", "libero_10"])
@@ -364,6 +388,17 @@ def main() -> None:
     args = ap.parse_args()
     if args.model == "fast_wam" and args.sigma_shift is None:
         ap.error("--model fast_wam needs --sigma-shift")
+    if args.model == "gr00t":  # its own protocol (openram.eval.gr00t_libero)
+        if args.preset or args.libero_plus or any(x is not None for x in (args.replan_steps, args.num_steps_wait,
+                                                                         args.max_steps, args.episodes_per_env)):  # fmt: skip
+            ap.error("--model gr00t runs GR00T's protocol: only --suites / --task-ids / --num-trials / --seed")
+        tasks = [(s, i) for s in args.suites for i in args.task_ids or range(libero.SUITES[s][0])]
+        policy, processor, params = load_gr00t(args.ckpt, args.base_vlm)
+        result = gr00t_libero.evaluate(policy, processor, tasks=tasks, num_trials=args.num_trials or 10,
+                                       seed=0 if args.seed is None else args.seed, run_dir=args.run_dir,
+                                       params=params)  # fmt: skip
+        print(json.dumps({k: result[k] for k in ("suites", "average", "wall_time_s")}, indent=1))
+        return
     args.num_trials = args.num_trials or (1 if args.libero_plus else 50)
     args.sim_env = args.sim_env or SIM_ENVS[args.model] + ("_plus" if args.libero_plus else "")
     os.environ.setdefault("MUJOCO_GL", "egl")  # the simulator workers (which inherit it) render on the GPU

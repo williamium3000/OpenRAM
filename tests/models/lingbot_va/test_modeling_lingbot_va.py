@@ -186,11 +186,14 @@ def test_training_loss_reaches_every_trained_weight(monkeypatch):
                                                                               "linear_2.weight", "linear_2.bias")}  # fmt: skip
 
 
-def test_processor_stacks_latent_samples_for_training(tokenizer_file):
+def test_processor_makes_one_pass_per_latent_sample(tokenizer_file):
+    """Episodes differ in length: one training pass per sample (the reference's batches of one)."""
     processor = LingBotVAProcessor(TINY, tokenizer_file=tokenizer_file)
     s = {"latents": torch.zeros(48, 4, 2, 4), "text_emb": torch.zeros(6, 12),
          "actions": torch.zeros(5, 4, 3, 1), "actions_mask": torch.ones(5, 4, 3, 1, dtype=torch.bool)}  # fmt: skip
-    out = processor([s, s], mode="train")
-    assert {k: tuple(v.shape) for k, v in out.items()} == {
-        "latents": (2, 48, 4, 2, 4), "text_emb": (2, 6, 12), "actions": (2, 5, 4, 3, 1), "actions_mask": (2, 5, 4, 3, 1)
+    longer = s | {"latents": torch.zeros(48, 6, 2, 4)}
+    out = processor([s, longer], mode="train")
+    assert [tuple(p["latents"].shape) for p in out] == [(1, 48, 4, 2, 4), (1, 48, 6, 2, 4)]
+    assert {k: tuple(v.shape) for k, v in out[0].items()} == {
+        "latents": (1, 48, 4, 2, 4), "text_emb": (1, 6, 12), "actions": (1, 5, 4, 3, 1), "actions_mask": (1, 5, 4, 3, 1)
     }  # fmt: skip

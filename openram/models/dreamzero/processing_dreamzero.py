@@ -13,9 +13,10 @@
 - Actions: [B, 24, 32] -> first 8 dims, q99 inverse in float32; the 7 joints are relative to the current joint state
   (added back in float64); the gripper is absolute.
 
-Training targets (`mode="train"`) are the reference's collated batch: `action` / `action_mask` already chunked by its
-dataset (relative joints, normalized), as `scripts/parity/dreamzero_train.py` feeds them; the reference's random crop and
-color jitter are not reproduced.
+Training (`mode="train"`): samples already in the reference's training format (its dataset's output: `TRAIN_KEYS`,
+tiled uint8 clip, UMT5 ids, `action` / `action_mask` chunked, relative joints, normalized), stacked, as
+`scripts/parity/dreamzero_train*.py` build them; the reference's DROID sampling, random crop and color jitter are not
+ported.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from openram.processing_utils import PolicyProcessor
 TOKENIZER_NAME = "tokenizer.json"
 CAMERAS = ("exterior_image_1_left", "exterior_image_2_left", "wrist_image_left")
 EMBODIMENT = "oxe_droid"
+TRAIN_KEYS = ("images", "text_ids", "text_mask", "state", "action", "action_mask", "has_real_action")
 
 
 def q99_normalize(x: torch.Tensor, stats: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -88,8 +90,8 @@ class DreamZeroProcessor(PolicyProcessor):
     def __call__(self, samples: list[dict[str, Any]], mode: Literal["train", "infer"]) -> dict[str, torch.Tensor]:
         """Inference samples: `observation.images.<camera>` uint8 [T, 180, 320, 3] (T = 1 on an episode's first call,
         else 4), `observation.state` float64 [1, 8] (joints, gripper), `task`."""
-        if mode == "train":
-            raise NotImplementedError("training batches come from the reference's DROID pipeline (see module doc)")
+        if mode == "train":  # samples in the reference's training format (see module doc), stacked
+            return {k: torch.stack([s[k] for s in samples]) for k in TRAIN_KEYS}
         stats = self.stats
         assert stats is not None
         c = self.config

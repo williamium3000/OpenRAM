@@ -144,3 +144,23 @@ class LiberoIpecMixture(torch.utils.data.Dataset):
             image = self.images[suite][frame - item["frame_index"] % 2]
             item |= {k: image[k] for k in self.cams}
         return to_canonical(item, self.req)
+
+
+class LiberoIpecSuite(torch.utils.data.Dataset):
+    """Canonical samples of one suite as GR00T N1.7 fine-tunes on it (Isaac-GR00T 708617f
+    `ShardedSingleStepDataset`): only the frames whose whole action chunk lies inside the episode (its
+    `get_effective_episode_length`: length - horizon + 1 per episode), in episode order. Their order (shards of 10 %
+    of an episode's steps, a shard schedule, a shuffle buffer per DataLoader worker) is not reproduced: the trainer
+    shuffles these frames uniformly per epoch."""
+
+    def __init__(self, root: str | Path, req: DataRequirements):
+        self.req, self.data = req, LeRobotDataset(root, delta_indices(req))
+        h = req.action_horizon
+        self.frames = np.concatenate([np.arange(a, b - h + 1) for a, b in zip(self.data.ep_from.tolist(),
+                                                                              self.data.ep_to.tolist(), strict=True)])  # fmt: skip
+
+    def __len__(self) -> int:
+        return len(self.frames)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        return to_canonical(self.data[int(self.frames[index])], self.req)

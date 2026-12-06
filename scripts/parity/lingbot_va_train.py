@@ -15,6 +15,8 @@ and sha1 of every local gradient shard (after clipping) and parameter shard (aft
   torchrun --nproc-per-node W lingbot_va_train.py ref --samples D/samples.pt --out D/ref
   torchrun --nproc-per-node W lingbot_va_train.py ours --samples D/samples.pt --out D/ours
   compare D/ref D/ours
+One GPU (`--nproc-per-node 1`, the same samples file): the 5B model does not fit, `--layers 10` on both sides keeps
+the first 10 blocks.
 """
 
 from __future__ import annotations
@@ -129,6 +131,7 @@ def ref(args: argparse.Namespace) -> None:
         config.param_dtype, config.patch_size  # fmt: skip
     t.transformer = ref_train.load_transformer(str(RELEASE / "transformer"), torch_dtype=torch.float32,
                                                torch_device="cpu", attn_mode="flex")  # fmt: skip
+    t.transformer.blocks = t.transformer.blocks[: args.layers]
     ref_train.apply_ac(t.transformer)
     t.transformer = ref_train._configure_model(model=t.transformer, shard_fn=ref_train.shard_model,
                                                param_dtype=t.dtype, device=t.device, eval_mode=False)  # fmt: skip
@@ -180,6 +183,7 @@ def ours(args: argparse.Namespace) -> None:
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
     policy = load_release(RELEASE)
+    policy.transformer.blocks = policy.transformer.blocks[: args.layers]
     processor = LingBotVAProcessor(policy.config, tokenizer_file=RELEASE / "tokenizer/tokenizer.json")
     samples = torch.load(args.samples, weights_only=False)["samples"][: args.steps * world]
     log = Log(Path(args.out), rank)
@@ -200,9 +204,9 @@ def ours(args: argparse.Namespace) -> None:
     trainer_module.save_checkpoint = trainer_module.export_policy = lambda *a, **k: None  # (no 60 GB of saves)
     targs = TrainingArguments(
         output_dir=args.out + "/run", batch_size=1, num_epochs=1, total_steps=args.steps, lr=1e-5, betas=(0.9, 0.95),
-        weight_decay=0.1, warmup_ratio=(10 - 1e-6) / args.steps, hf_warmup=True, min_lr_ratio=1.0, max_grad_norm=2.0,
-        param_dtype="bfloat16", reduce_dtype="float32", cast_forward_inputs=False, seed=SEED, shuffle=False,
-        log_every=1,
+        weight_decay=0.1, fused_adamw=True, warmup_ratio=(10 - 1e-6) / args.steps, hf_warmup=True, min_lr_ratio=1.0,
+        max_grad_norm=2.0, param_dtype="bfloat16", reduce_dtype="float32", cast_forward_inputs=False, seed=SEED,
+        shuffle=False, log_every=1,
     )  # fmt: skip
     train(targs, policy, processor, samples)
     dist.destroy_process_group()
@@ -236,6 +240,7 @@ def main() -> None:
     ap.add_argument("--out")
     ap.add_argument("--steps", type=int, default=3)
     ap.add_argument("--world", type=int, default=2)
+    ap.add_argument("--layers", type=int)  # keep the first n blocks (both sides): the 5B model does not fit one GPU
     ap.add_argument("a", nargs="?")
     ap.add_argument("b", nargs="?")
     args = ap.parse_args()

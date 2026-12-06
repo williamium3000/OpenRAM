@@ -84,7 +84,8 @@ reserved for training. Parity is therefore checked open loop on DROID data, thro
 - `convert_dreamzero_checkpoint.py`: released checkpoint -> openram policy + processor (decoder dropped).
 - Deviations: no ftfy text cleaning (checked: ftfy changes none of the 123,259 DROID task strings); the training
   data pipeline (sharded DROID sampler,
-  random crop, color jitter, relative-action chunking) is not ported: `mode="train"` takes the reference's batches.
+  random crop, color jitter, relative-action chunking) is not ported: `mode="train"` stacks samples in the reference's
+  training format.
 
 ## Servers
 - Env `envs/dreamzero_ref` (`scripts/setup_dreamzero_ref.sh`): Python 3.11, torch 2.8.0+cu129, flash-attn 2.8.3,
@@ -125,6 +126,18 @@ then AdamW on float32 masters (DeepSpeed's bf16 update: lr 1e-5, betas 0.95 / 0.
 - With deterministic kernels on both sides (`--deterministic`: flash-attn's deterministic backward and
   `torch.use_deterministic_algorithms`): **3 / 3 steps bit-identical**: loss (1.3428349, 0.8234789, 1.2933202), all
   101 gradients, grad norms (14.063210, 8.475478, 8.291140) and all 101 updated parameters.
-- Not covered: the reference's DROID dataset sampling / augmentation, multi-GPU (ZeRO-2 reduction), and running the
-  step through `openram.trainer` itself (its DeepSpeed-style bf16 update was validated on other ports; the update
-  here is the same emulation applied to both sides).
+- Through both trainers, 2 GPUs (`scripts/parity/dreamzero_train_multi.{sh,py}`, <host>, 2026-12-05, runs
+  `dreamzero_t2`, **TRAIN_PARITY_PASS**): the reference's `VLATrainer` (HF Trainer, transformers 4.51.3) with DeepSpeed
+  0.20.2 ZeRO-2 (`configs/deepspeed/zero2.json`; the full-finetune script's `zero2_offload.json` moves the optimizer
+  to the CPU, which the cut model does not need) and the recipe's arguments (AdamW lr 1e-5, betas 0.95 / 0.999, eps
+  1e-8, wd 1e-5 on its decay group, cosine with 5% warmup, clip 1.0, bf16 + tf32, batch 1 per GPU) vs
+  `openram.trainer.train` (FSDP2, `DreamZeroProcessor` in `mode="train"`), same cut model, 4 steps, deterministic
+  kernels on both sides. Batch k = a 33-frame clip of episode k % 4 from frame 33 * (k // 4) (random normalized
+  states / actions); rank r's step s = batch 2s + r on both sides (theirs: accelerate's `IterableDatasetShard`), torch
+  seeded per rank and step. Every step on both ranks: loss identical; per step: gradient norm identical (0 ulps; 15.09,
+  11.82, 10.14, 6.48: clipping active), lr identical, **all 101 reduced gradients identical**, **all 101 float32
+  masters identical after every update**. Our settings: `hf_weight_decay=True` (= their groups: no decay on LayerNorm
+  parameters and biases; the same 60 decayed tensors), `hf_warmup`, `deepspeed_clipping`, the default bf16 cast of
+  float inputs (HF Trainer casts float inputs to DeepSpeed's bf16 too). The same script on 1 GPU (`dreamzero_t1`):
+  all identical too (4 steps, 101 / 101 gradients and masters per step).
+- Not covered: the reference's DROID dataset sampling / augmentation (`mode="train"` takes samples in its format).
