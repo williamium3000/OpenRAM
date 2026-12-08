@@ -40,8 +40,10 @@ line like any recipe argument, change that for every model:
   (PEFT's `modules_to_save`, e.g. a freshly initialized action head). Exports are merged into the weights, so
   `from_pretrained` loads them like a full fine-tune.
 
-The first step raises if an adapter or a `train_modules` module gets no gradient (a layer the forward skips or runs
-without gradient: narrow `targets`). An FSDP unit (`_fsdp_modules`) that is only partly trained keeps its frozen
+The first step raises if a `train_modules` module or every adapter gets no gradient (run under `no_grad`, detached, or
+a weight used directly instead of calling its layer), and lists adapters on layers outside the loss's graph (e.g. a
+VLM's last-layer query on prefix tokens nothing reads), which stay untrained as their weights would in full
+fine-tuning. Delays and per-module learning rates (`lr_delays`, `lr_groups`) apply to adapters by prefix. An FSDP unit (`_fsdp_modules`) that is only partly trained keeps its frozen
 weights unsharded, a full copy per GPU, and needs torch ≥ 2.7 (FSDP2's `ignored_params`; the torch 2.6 reference envs
 of StarVLA and SimVLA lack it). A LoRA target cannot share its weight with another layer (tied embeddings).
 

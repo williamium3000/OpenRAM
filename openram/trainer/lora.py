@@ -62,5 +62,6 @@ def apply_lora(module: nn.Module, r: int, alpha: float, targets: str, generator:
 
 
 def merged_weight(weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scaling: float) -> torch.Tensor:
-    """`weight` + `scaling` * B @ A (peft's `get_delta_weight`), in float32, returned in `weight`'s dtype."""
-    return (weight.float() + (b.float() @ a.float()) * scaling).to(weight.dtype)
+    """`weight` + `scaling` * B @ A (peft's `get_delta_weight`), in float64 (no TF32, whatever the global setting),
+    returned in `weight`'s dtype."""
+    return (weight.double() + (b.double() @ a.double()) * scaling).to(weight.dtype)

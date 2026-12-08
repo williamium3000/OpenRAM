@@ -462,15 +462,29 @@ class _BypassingToy(ToyPolicy):
         return torch.nn.functional.silu(h) + self.frozen_bias(torch.ones(s.shape[0], 1, dtype=s.dtype))
 
 
-def test_an_adapter_without_gradient_raises(tmp_path):
-    args, policy, processor, data = toy_recipe.recipe(
+def test_adapters_without_gradient_raise_if_all_listed_if_some(tmp_path, capsys):
+    args, policy, processor, data = toy_recipe.recipe(  # (`train_modules`: something to backpropagate into)
         str(tmp_path / "run"),
         max_steps=2,
         lora={"r": 2, "alpha": 2, "targets": "obs_encoder.0"},
         train_modules=("denoiser",),
     )
-    with pytest.raises(RuntimeError, match=r"obs_encoder\.0\.lora_A\.weight"):
+    with pytest.raises(RuntimeError, match="any LoRA adapter"):
         train(args, _BypassingToy(policy.config), processor, data)
+    args, policy, processor, data = toy_recipe.recipe(
+        str(tmp_path / "run2"), max_steps=2, lora={"r": 2, "alpha": 2, "targets": "obs_encoder.0,denoiser.2"}
+    )
+    train(args, _BypassingToy(policy.config), processor, data)
+    assert "not trained: ['obs_encoder.0']" in capsys.readouterr().out
+
+
+def test_train_modules_without_gradient_raise(tmp_path):
+    args, policy, processor, data = toy_recipe.recipe(
+        str(tmp_path / "run"), max_steps=2, train_modules=("obs_encoder",)
+    )
+    policy.obs_encoder.register_forward_hook(lambda m, a, o: o.detach())
+    with pytest.raises(RuntimeError, match=r"train_modules \['obs_encoder'\]"):
+        train(args, policy, processor, data)
 
 
 class _TrainedFrozenToy(ToyPolicy):

@@ -309,11 +309,11 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
         apply_lora(policy, **args.lora, generator=torch.Generator().manual_seed(args.seed))
     for m in args.train_modules:
         policy.get_submodule(m).requires_grad_(True)
-    # checked at the first step: each adapter, and each of `train_modules` (some parameter), gets a gradient (a layer
-    # computed from its weight directly, a module run under no_grad or detached would stay untrained silently)
-    must_learn = {f"{n}.lora_{x}.weight": [f"{n}.lora_{x}.weight"]
-                  for n, m in policy.named_modules() if isinstance(m, LoRALinear) for x in "AB"}  # fmt: skip
-    must_learn |= {m: [f"{m}.{n}" for n, _ in policy.get_submodule(m).named_parameters()] for m in args.train_modules}
+    # checked at the first step: each of `train_modules` and some adapter get a gradient (a module run under no_grad or
+    # detached, layers computed from their weights directly would stay untrained silently); adapters on layers outside
+    # the loss's graph (e.g. a VLM's last-layer query on prefix tokens nothing reads) are listed
+    lora_layers = [n for n, m in policy.named_modules() if isinstance(m, LoRALinear)]
+    must_learn = {m: [f"{m}.{n}" for n, _ in policy.get_submodule(m).named_parameters()] for m in args.train_modules}
     params = shard(
         policy, dtype, device, reduce_dtype, args.round_master_weights, args.cast_forward_inputs, args.master_weights
     )
@@ -425,8 +425,15 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
             if step == start_step:
                 by_name = dict(policy.named_parameters(remove_duplicate=False))
                 if unreached := [k for k, ns in must_learn.items() if all(by_name[n].grad is None for n in ns)]:
-                    raise RuntimeError(f"no gradient reached {unreached}: computed from the weight directly, under "
-                                       "no_grad or detached?")  # fmt: skip
+                    raise RuntimeError(
+                        f"no gradient reached train_modules {unreached}: run under no_grad or detached?"
+                    )
+                dead = [n for n in lora_layers if by_name[f"{n}.lora_B.weight"].grad is None]
+                if dead and len(dead) == len(lora_layers):
+                    raise RuntimeError("no gradient reached any LoRA adapter: the targets computed from their weights "
+                                       "directly, under no_grad or detached?")  # fmt: skip
+                if dead and rank == 0:
+                    print(f"LoRA layers outside the loss's graph, not trained: {dead}", flush=True)
             if args.torch_clipping:
                 clip_dtype = getattr(torch, args.clip_dtype) if args.clip_dtype else None
                 grad_norm = clip_grad_norm_torch(params, args.max_grad_norm, clip_dtype)
