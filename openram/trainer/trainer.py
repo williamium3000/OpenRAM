@@ -37,6 +37,7 @@ from torch.utils.data import DataLoader
 from openram.modeling_utils import PreTrainedPolicy
 from openram.processing_utils import PolicyProcessor
 from openram.trainer.checkpoint import export_policy, latest_checkpoint, load_checkpoint, prune, save_checkpoint
+from openram.trainer.lora import LoRALinear, apply_lora
 from openram.trainer.sampler import ResumableSampler
 from openram.trainer.te_adam import TEFusedAdam
 
@@ -83,6 +84,11 @@ class TrainingArguments:
     autocast_dtype: str | None = None  # forward under torch.autocast in this dtype (Lightning's "bf16-mixed" with
     # param_dtype float32: LeWM)
     ema_decay: float | None = None  # EMA of the fp32 weights after every update (JAX / openpi); exported instead
+    train_modules: tuple[str, ...] = ()  # submodules trained in full and in train mode (their frozen submodules too):
+    # added to the recipe's trainable parameters (e.g. a VLM it freezes), or with `lora` the only ones trained besides
+    # the adapters (PEFT's `modules_to_save`)
+    lora: dict | None = None  # {"r", "alpha", "targets"}: `apply_lora` (PEFT's LoRA) on the policy, every other
+    # parameter frozen; exported merged into the weights
     seed: int = 42
     seed_per_rank: bool = (
         True  # training RNG seeded with seed + rank; False: seed on every rank (HF Trainer's set_seed)
@@ -172,7 +178,11 @@ def shard(
     ignore = lambda s: {"ignored_params": s} if s else {}  # noqa: E731
     for module in reversed(list(policy.modules())):  # (nested units: children first)
         if type(module).__name__ in policy._fsdp_modules:
-            fully_shard(module, mesh=mesh, mp_policy=mp, **ignore(keep_fp32))
+            # a unit both trained and frozen (LoRA, `train_modules`) leaves its frozen parameters to the root, like the
+            # policy's other frozen ones (FSDP2 wants one dtype per unit: float32 masters, `dtype` frozen weights)
+            own = list(module.parameters())
+            mixed = {p for p in own if not p.requires_grad} if any(p.requires_grad for p in own) else set()
+            fully_shard(module, mesh=mesh, mp_policy=mp, **ignore(keep_fp32 | mixed))
     fully_shard(policy, mesh=mesh, mp_policy=mp, **ignore(frozen | keep_fp32))
     if dist.get_world_size() == 1 and device.type == "cuda":
         # NCCL 2.21 / 2.26 on one rank: an AVG (or PreMulSum) reduce-scatter leaves the tail of some sizes unwritten
@@ -294,6 +304,16 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
 
     reduce_dtype = getattr(torch, args.reduce_dtype) if args.reduce_dtype else None
     autocast = getattr(torch, args.autocast_dtype) if args.autocast_dtype else None
+    if args.lora is not None:
+        policy.requires_grad_(False)
+        apply_lora(policy, **args.lora, generator=torch.Generator().manual_seed(args.seed))
+    for m in args.train_modules:
+        policy.get_submodule(m).requires_grad_(True)
+    # checked at the first step: each adapter, and each of `train_modules` (some parameter), gets a gradient (a layer
+    # computed from its weight directly, a module run under no_grad or detached would stay untrained silently)
+    must_learn = {f"{n}.lora_{x}.weight": [f"{n}.lora_{x}.weight"]
+                  for n, m in policy.named_modules() if isinstance(m, LoRALinear) for x in "AB"}  # fmt: skip
+    must_learn |= {m: [f"{m}.{n}" for n, _ in policy.get_submodule(m).named_parameters()] for m in args.train_modules}
     params = shard(
         policy, dtype, device, reduce_dtype, args.round_master_weights, args.cast_forward_inputs, args.master_weights
     )
@@ -306,7 +326,8 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
         p: next((lr for m, lr in args.lr_groups.items() if names[p].startswith(m + ".")), args.lr) for p in params
     }
     matches = lambda n, m: n == m or n.startswith(m + ".")  # noqa: E731
-    if unmatched := [m for m in args.lr_delays if not any(matches(names[p], m) for p in params)]:
+    known = names.values() if args.lora is not None else [names[p] for p in params]  # (LoRA freezes a recipe's delays)
+    if unmatched := [m for m in args.lr_delays if not any(matches(n, m) for n in known)]:
         raise ValueError(f"lr_delays {unmatched} match no trainable parameter")
     delay_of = {p: max([d for m, d in args.lr_delays.items() if matches(names[p], m)], default=0) for p in params}
     # per lr (`lr_groups`' order, then the rest) and delay; foreach kernels cannot mix sharded and replicated parameters
@@ -359,6 +380,8 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
         _write_status(out, state="running", step=step, total_steps=stop)
 
     policy.train()
+    for m in args.train_modules:  # (the policy keeps its frozen modules in eval mode)
+        policy.get_submodule(m).train()
     start_step, t_start = step, time.perf_counter()
     log_step, t_log, data_s = step, t_start, 0.0
     while step < stop:
@@ -399,6 +422,11 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
                     (output.loss / len(passes)).backward()
                 losses += torch.stack([output.loss.detach(), *output.loss_dict.values()]) / len(passes)
             reduce_replicated(replicated)
+            if step == start_step:
+                by_name = dict(policy.named_parameters(remove_duplicate=False))
+                if unreached := [k for k, ns in must_learn.items() if all(by_name[n].grad is None for n in ns)]:
+                    raise RuntimeError(f"no gradient reached {unreached}: computed from the weight directly, under "
+                                       "no_grad or detached?")  # fmt: skip
             if args.torch_clipping:
                 clip_dtype = getattr(torch, args.clip_dtype) if args.clip_dtype else None
                 grad_norm = clip_grad_norm_torch(params, args.max_grad_norm, clip_dtype)

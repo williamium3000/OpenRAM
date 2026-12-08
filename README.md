@@ -28,6 +28,23 @@ trainer; R = trained from scratch with OpenRAM (success %, the reference's proto
 | LingBot-VA | LIBERO-Long | ✓ | ✓ (2 GPUs; 1 GPU on 10 blocks; data per-bit) | not run (recipe + smoke ready; ~26 h on 8 A100) | `docs/models/lingbot_va.md` |
 | DreamZero | DROID (open loop; sim needs Isaac Sim) | ✓ | ✓ (our trainer, 2 GPUs; deterministic, cut model) | – | `docs/models/dreamzero.md` |
 
+## Fine-tuning modes
+
+A recipe trains what its reference trains (frozen encoders stay frozen). Two `TrainingArguments`, set on the command
+line like any recipe argument, change that for every model:
+
+- `train_modules=('vlm',)`: also train these submodules in full (frozen ones inside them included), in train mode
+  (e.g. SmolVLA's `vlm`, GR00T's `backbone`).
+- `lora={'r':16,'alpha':32,'targets':'q_proj,v_proj'}`: PEFT's LoRA (its init and forward) on the plain `nn.Linear`s
+  named by `targets` (full names or their last components); every other parameter is frozen, except `train_modules`
+  (PEFT's `modules_to_save`, e.g. a freshly initialized action head). Exports are merged into the weights, so
+  `from_pretrained` loads them like a full fine-tune.
+
+The first step raises if an adapter or a `train_modules` module gets no gradient (a layer the forward skips or runs
+without gradient: narrow `targets`). An FSDP unit (`_fsdp_modules`) that is only partly trained keeps its frozen
+weights unsharded, a full copy per GPU, and needs torch ≥ 2.7 (FSDP2's `ignored_params`; the torch 2.6 reference envs
+of StarVLA and SimVLA lack it). A LoRA target cannot share its weight with another layer (tied embeddings).
+
 ```bash
 uv sync --extra dev
 uv run pytest

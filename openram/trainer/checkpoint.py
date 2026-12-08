@@ -30,6 +30,7 @@ from torch.distributed.tensor import DTensor
 
 from openram.modeling_utils import WEIGHTS_NAME, PreTrainedPolicy
 from openram.processing_utils import PolicyProcessor
+from openram.trainer.lora import LoRALinear, merged_weight
 
 COMPLETE = ".complete"
 _OPTIONS = StateDictOptions(ignore_frozen_params=True)
@@ -102,18 +103,23 @@ def export_policy(
 ) -> None:
     """Write `policy` (trainable weights, sharded or replicated, cast to the compute `dtype` if given; those named in
     `float32`, the ones the policy computes in float32, stay float32) and `processor` for `from_pretrained`. A tied weight (one parameter under several names) is written once, under the name safetensors'
-    `save_model` keeps (the first in sorted order), as `save_pretrained` writes it."""
+    `save_model` keeps (the first in sorted order), as `save_pretrained` writes it. LoRA adapters are written merged
+    into their layers' weights."""
     trainable = {n for n, p in policy.named_parameters(remove_duplicate=False) if p.requires_grad}
     names: dict[int, list[str]] = {}
     for name, value in policy.state_dict(keep_vars=True).items():
         names.setdefault(id(value), []).append(name)
     kept = {min(group) for group in names.values()}
+    loras = {n: m for n, m in policy.named_modules() if isinstance(m, LoRALinear)}  # adapters merged into the weights
+    adapters = {f"{n}.lora_{x}.weight" for n in loras for x in "AB"}
+    full = lambda t: t.full_tensor() if isinstance(t, DTensor) else t  # noqa: E731 (collective: every rank runs it)
     weights = {}
     for name, value in policy.state_dict().items():
-        if name not in kept:
+        if name not in kept or name in adapters:
             continue
-        if isinstance(value, DTensor):
-            value = value.full_tensor()  # collective: every rank runs it
+        value = full(value)
+        if name.endswith(".weight") and (m := loras.get(name.removesuffix(".weight"))) is not None:
+            value = merged_weight(value, full(m.lora_A.weight), full(m.lora_B.weight), m.scaling)
         if name in trainable and dtype is not None and name not in float32:
             value = value.to(dtype)
         if dist.get_rank() == 0:

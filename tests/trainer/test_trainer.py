@@ -8,9 +8,12 @@ import math
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.checkpoint.filesystem import FileSystemReader
+from torch.distributed.tensor import DTensor
 
 from openram.outputs import PolicyOutput
 from openram.trainer import train
+from openram.trainer.lora import merged_weight
 from tests.toy_policy import ToyPolicy, ToyProcessor
 from tests.trainer import toy_recipe
 
@@ -20,6 +23,9 @@ def process_group(tmp_path):
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
     yield
     dist.destroy_process_group()
+    # DTensor caches op output specs per mesh, and the 1-rank meshes of successive process groups compare equal: a
+    # cached spec would carry a destroyed group (seen on a GPU host, torch 2.7.1). One process group per run in training.
+    DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache.cache_clear()  # pyright: ignore
 
 
 def _metrics(run) -> list[dict]:
@@ -400,3 +406,97 @@ def test_autocast_runs_the_forward_in_the_autocast_dtype(tmp_path, monkeypatch):
     train(args, policy, processor, data)
     assert seen == [(True, torch.bfloat16)] * 2
     assert all(p.dtype == torch.float32 for p in policy.parameters())
+
+
+LORA = {"r": 2, "alpha": 4, "targets": "denoiser.2"}
+
+
+def test_lora_trains_the_adapters_and_train_modules_only(tmp_path):
+    run = tmp_path / "run"
+    args, policy, processor, data = toy_recipe.recipe(str(run), max_steps=4, lora=LORA, train_modules=("denoiser.4",))
+    before = {k: v.clone() for k, v in policy.state_dict().items()}
+    train(args, policy, processor, data)
+    after = _full_state(policy)
+    trained = {"denoiser.2.lora_A.weight", "denoiser.2.lora_B.weight", "denoiser.4.weight", "denoiser.4.bias"}
+    assert {k for k in after if k not in before or not torch.equal(after[k], before[k])} == trained
+    saved = FileSystemReader(run / "ckpt" / "step_000004" / "dcp").read_metadata().state_dict_metadata
+    assert {k.removeprefix("model.") for k in saved if k.startswith("model.")} == trained  # adapters, not the base
+
+    exported = ToyPolicy.from_pretrained(run / "policy" / "step_000004")  # strict: the plain policy's weights
+    a, b = after["denoiser.2.lora_A.weight"], after["denoiser.2.lora_B.weight"]
+    merged = merged_weight(after["denoiser.2.weight"], a, b, 2.0)
+    assert torch.equal(exported.state_dict()["denoiser.2.weight"], merged)
+    for k, v in exported.state_dict().items():
+        if k != "denoiser.2.weight":
+            assert torch.equal(v, after[k]), k
+
+
+def test_lora_resume_gives_identical_steps(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    kw = {"lora": LORA, "train_modules": ("denoiser.4",)}
+    train(*toy_recipe.recipe(str(a), max_steps=6, **kw))
+    train(*toy_recipe.recipe(str(b), max_steps=3, **kw))
+    train(*toy_recipe.recipe(str(b), max_steps=6, **kw))  # resumes from b/ckpt/step_000003
+    keys = ("step", "loss", "grad_norm")
+    assert [[m[k] for k in keys] for m in _metrics(b)] == [[m[k] for k in keys] for m in _metrics(a)]
+
+
+def test_lora_in_fsdp_units_keeps_the_frozen_weights_in_the_compute_dtype(tmp_path):
+    """A unit with frozen bf16 weights and float32 adapter masters (FSDP2 wants one dtype per unit)."""
+    args, policy, processor, data = toy_recipe.recipe(
+        str(tmp_path / "run"), max_steps=3, param_dtype="bfloat16", lora=LORA, train_modules=("denoiser.4",)
+    )
+    policy = _UnitToy(policy.config)
+    train(args, policy, processor, data)
+    state = _full_state(policy)
+    assert state["denoiser.2.weight"].dtype == torch.bfloat16 and state["denoiser.4.weight"].dtype == torch.float32
+    assert state["denoiser.2.lora_B.weight"].dtype == torch.float32 and state["denoiser.2.lora_B.weight"].any()
+
+
+class _BypassingToy(ToyPolicy):
+    """Computes obs_encoder.0 from its weight directly: an adapter on it would never run."""
+
+    def encode_observation(self, inputs, *, state=None):
+        s, w, b = inputs["state"], self.obs_encoder.get_parameter("0.weight"), self.obs_encoder.get_parameter("0.bias")
+        h = torch.nn.functional.linear(s.reshape(s.shape[0], -1), w, b)
+        return torch.nn.functional.silu(h) + self.frozen_bias(torch.ones(s.shape[0], 1, dtype=s.dtype))
+
+
+def test_an_adapter_without_gradient_raises(tmp_path):
+    args, policy, processor, data = toy_recipe.recipe(
+        str(tmp_path / "run"),
+        max_steps=2,
+        lora={"r": 2, "alpha": 2, "targets": "obs_encoder.0"},
+        train_modules=("denoiser",),
+    )
+    with pytest.raises(RuntimeError, match=r"obs_encoder\.0\.lora_A\.weight"):
+        train(args, _BypassingToy(policy.config), processor, data)
+
+
+class _TrainedFrozenToy(ToyPolicy):
+    def forward(self, **inputs):
+        assert self.frozen_bias.training  # a module trained by `train_modules` leaves eval mode
+        return super().forward(**inputs)
+
+
+def test_train_modules_train_a_frozen_module(tmp_path):
+    args, policy, processor, data = toy_recipe.recipe(
+        str(tmp_path / "run"), max_steps=3, train_modules=("frozen_bias",)
+    )
+    policy = _TrainedFrozenToy(policy.config)
+    before = policy.frozen_bias.weight.clone()
+    train(args, policy, processor, data)
+    assert not torch.equal(_full_state(policy)["frozen_bias.weight"], before)
+
+
+def test_train_modules_must_exist(tmp_path):
+    args, policy, processor, data = toy_recipe.recipe(str(tmp_path / "run"), max_steps=1, train_modules=("nope",))
+    with pytest.raises(AttributeError, match="nope"):
+        train(args, policy, processor, data)
+
+
+def test_train_modules_with_a_tied_weight(tmp_path):
+    """`head.weight` is `denoiser.2.weight` (registered first): the gradient check finds it under either name."""
+    args, policy, processor, data = toy_recipe.recipe(str(tmp_path / "run"), max_steps=1, tied=True,
+                                                      train_modules=("head",))  # fmt: skip
+    train(args, policy, processor, data)

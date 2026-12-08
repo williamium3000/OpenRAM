@@ -41,7 +41,8 @@ class PreTrainedPolicy(nn.Module):
     # Submodules whose float tensors stay float32 under `to_dtype` (e.g. noise-schedule buffers).
     _keep_in_fp32_modules: ClassVar[tuple[str, ...]] = ()
     # Module classes (names) the trainer wraps as FSDP units of their own (e.g. decoder layers: the trainer then
-    # gathers one layer's weights at a time instead of the whole policy). All their parameters must be trainable.
+    # gathers one layer's weights at a time instead of the whole policy). A unit that trains only some of its parameters
+    # (LoRA, `train_modules`) leaves the frozen ones unsharded.
     _fsdp_modules: tuple[str, ...] = ()  # (an instance may narrow it, e.g. by its config)
 
     def __init__(self, config: PolicyConfig):

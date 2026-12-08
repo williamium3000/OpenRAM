@@ -38,10 +38,20 @@ class TiedPolicy(ToyPolicy):
         self.head.weight = cast(torch.nn.Linear, self.denoiser[2]).weight
 
 
-def recipe(output_dir: str, num_samples: int = 10, fp32_layer: bool = False, tied: bool = False, **overrides):
+def recipe(
+    output_dir: str,
+    num_samples: int = 10,
+    fp32_layer: bool = False,
+    tied: bool = False,
+    units: bool = False,
+    **overrides,
+):
     config = ToyConfig()
     torch.manual_seed(0)  # same frozen weights in every run (they are not checkpointed)
-    policy = (Fp32DenoiserPolicy if fp32_layer else TiedPolicy if tied else ToyPolicy)(config)
+    cls = Fp32DenoiserPolicy if fp32_layer else TiedPolicy if tied else ToyPolicy
+    if units:  # obs_encoder and denoiser as FSDP units of their own
+        cls = type(f"Unit{cls.__name__}", (cls,), {"_fsdp_modules": ("Sequential",)})
+    policy = cls(config)
     args = TrainingArguments(
         output_dir=output_dir,
         batch_size=4,

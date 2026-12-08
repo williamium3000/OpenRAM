@@ -54,8 +54,36 @@ def test_two_rank_run_and_resume(tmp_path, device):
     assert all(m[2] > 0 for m in _metrics(a))  # gradients reach the shards
     wa, wb = (load_file(r / "policy" / "step_000012" / "model.safetensors") for r in (a, b))
     assert all(torch.equal(wa[k], wb[k]) for k in wa)
-    if device == "cuda":  # the replicated float32 layer is exported in the compute dtype too
-        assert wa["denoiser.0.weight"].dtype == torch.bfloat16
+    if device == "cuda":  # the replicated float32 layer is exported in float32, as the policy computes it
+        assert wa["denoiser.0.weight"].dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=[
+                pytest.mark.multi_gpu,
+                pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 CUDA devices"),
+            ],
+        ),
+    ],
+)
+def test_two_rank_lora_in_units_run_and_resume(tmp_path, device):
+    """LoRA inside FSDP units: a unit mixing frozen weights (bf16 on CUDA), adapters and a `train_modules` layer
+    (float32 masters), and an all-frozen unit; exported merged. (Not with `fp32_layer`: that policy calls the
+    denoiser's layers one by one, which a denoiser unit's hooks would miss.)"""
+    extra = ("units=True", "fp32_layer=False", "lora={'r':2,'alpha':4,'targets':'denoiser.2'}",
+             "train_modules=('denoiser.4',)")  # fmt: skip
+    a, b = tmp_path / "a", tmp_path / "b"
+    _run(a, 8, device, "save_every=4", *extra)
+    _run(b, 4, device, *extra)
+    _run(b, 8, device, *extra)
+    assert _metrics(b) == _metrics(a)
+    wa, wb = (load_file(r / "policy" / "step_000008" / "model.safetensors") for r in (a, b))
+    assert not any("lora" in k for k in wa) and all(torch.equal(wa[k], wb[k]) for k in wa)
 
 
 class _Wide(torch.nn.Module):

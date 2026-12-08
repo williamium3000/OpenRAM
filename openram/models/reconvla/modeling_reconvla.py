@@ -483,9 +483,12 @@ class ReconVLAPolicy(PreTrainedPolicy):
 
     def image_features(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """`encode_images`: SigLIP in its own dtype, the features cast back to the pixels' dtype (the eval server feeds
-        float16 pixels, so its features are rounded to float16), then the projector."""
+        float16 pixels, so its features are rounded to float16), then the projector. Without gradient (the
+        reference's `no_grad`) unless SigLIP is trained (`train_modules`, LoRA)."""
         vision_dtype = self.vision.embeddings.patch_embedding.weight.dtype
-        with torch.no_grad():
+        with torch.set_grad_enabled(
+            torch.is_grad_enabled() and any(p.requires_grad for p in self.vision.parameters())
+        ):
             feats = self.vision(pixel_values.to(vision_dtype)).to(pixel_values.dtype)
         return self.mm_projector(feats.to(self.mm_projector[0].weight.dtype))
 
