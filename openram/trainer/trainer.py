@@ -433,7 +433,8 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
                     raise RuntimeError("no gradient reached any LoRA adapter: the targets computed from their weights "
                                        "directly, under no_grad or detached?")  # fmt: skip
                 if dead and rank == 0:
-                    print(f"LoRA layers outside the loss's graph, not trained: {dead}", flush=True)
+                    print(f"LoRA layers without gradient (outside the loss's graph, under no_grad or detached), "
+                          f"not trained: {dead}", flush=True)  # fmt: skip
             if args.torch_clipping:
                 clip_dtype = getattr(torch, args.clip_dtype) if args.clip_dtype else None
                 grad_norm = clip_grad_norm_torch(params, args.max_grad_norm, clip_dtype)

@@ -86,7 +86,7 @@ def test_init_is_peft_and_seeded():
     assert not _lora(nets[0], "blocks.0.q").lora_B.weight.any()
 
 
-@pytest.mark.parametrize(("targets", "error"), [("nope", ValueError), ("blocks", TypeError)])
+@pytest.mark.parametrize(("targets", "error"), [("nope", ValueError), ("q,nope", ValueError), ("blocks", TypeError)])
 def test_targets_must_match_plain_linears(targets, error):
     with pytest.raises(error):
         apply_lora(_Net(), r=2, alpha=2, targets=targets, generator=None)
@@ -119,3 +119,10 @@ def test_merged_weight_matches_the_adapter():
     x = torch.randn(3, 8)
     merged = merged_weight(lin.weight, lin.lora_A.weight, lin.lora_B.weight, lin.scaling)
     torch.testing.assert_close(F.linear(x, merged, lin.bias), net(x))
+
+
+def test_merged_weight_keeps_a_delta_below_bf16_precision():
+    weight = torch.ones(1, 1, dtype=torch.bfloat16)  # bf16 spacing at 1: 2**-7
+    a, b = torch.ones(1, 1), torch.full((1, 1), 2.0**-10)
+    merged = merged_weight(weight, a, b, scaling=1.0)
+    assert merged.dtype == torch.float32 and merged.item() == 1 + 2.0**-10

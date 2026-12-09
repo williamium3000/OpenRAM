@@ -37,15 +37,18 @@ line like any recipe argument, change that for every model:
   (e.g. SmolVLA's `vlm`, GR00T's `backbone`).
 - `lora={'r':16,'alpha':32,'targets':'q_proj,v_proj'}`: PEFT's LoRA (its init and forward) on the plain `nn.Linear`s
   named by `targets` (full names or their last components); every other parameter is frozen, except `train_modules`
-  (PEFT's `modules_to_save`, e.g. a freshly initialized action head). Exports are merged into the weights, so
-  `from_pretrained` loads them like a full fine-tune.
+  (PEFT's `modules_to_save`, e.g. a freshly initialized action head). Exports are merged into the weights, written
+  in float32 (a bf16 weight would round away a small delta), so `from_pretrained` loads them like a full fine-tune.
+  Every key of `targets` must match a layer.
 
 The first step raises if a `train_modules` module or every adapter gets no gradient (run under `no_grad`, detached, or
-a weight used directly instead of calling its layer), and lists adapters on layers outside the loss's graph (e.g. a
-VLM's last-layer query on prefix tokens nothing reads), which stay untrained as their weights would in full
-fine-tuning. Delays and per-module learning rates (`lr_delays`, `lr_groups`) apply to adapters by prefix. An FSDP unit (`_fsdp_modules`) that is only partly trained keeps its frozen
-weights unsharded, a full copy per GPU, and needs torch ≥ 2.7 (FSDP2's `ignored_params`; the torch 2.6 reference envs
-of StarVLA and SimVLA lack it). A LoRA target cannot share its weight with another layer (tied embeddings).
+a weight used directly instead of calling its layer), and lists the adapters that get none, which stay untrained: on
+layers outside the loss's graph (e.g. a VLM's last-layer query on prefix tokens nothing reads, as that weight would
+in full fine-tuning) or under `no_grad` (e.g. a text encoder: narrow `targets`). Delays and per-module learning rates
+(`lr_delays`, `lr_groups`) apply to adapters by prefix. Training with frozen parameters (any LoRA run, and an FSDP
+unit (`_fsdp_modules`) only partly trained, whose frozen weights stay unsharded, a full copy per GPU) needs torch ≥ 2.7
+(FSDP2's `ignored_params`; the torch 2.6 reference envs of StarVLA and SimVLA lack it). A LoRA target cannot share its
+weight with another layer (tied embeddings).
 
 ```bash
 uv sync --extra dev

@@ -37,9 +37,10 @@ def apply_lora(module: nn.Module, r: int, alpha: float, targets: str, generator:
     `target_modules`: a layer's full name or its last components); returns their names. Only plain `nn.Linear`
     layers: a subclass's own forward (another dtype, a fused path) would be replaced silently."""
     keys = targets.split(",")
-    names = [n for n, _ in module.named_modules() if n and any(n == k or n.endswith("." + k) for k in keys)]
-    if not names:
-        raise ValueError(f"LoRA targets {targets!r} match no module")
+    match = lambda n, k: n == k or n.endswith("." + k)  # noqa: E731
+    names = [n for n, _ in module.named_modules() if n and any(match(n, k) for k in keys)]
+    if unmatched := [k for k in keys if not any(match(n, k) for n in names)]:
+        raise ValueError(f"LoRA targets {unmatched} match no module")
     uses = collections.Counter(id(p) for _, p in module.named_parameters(remove_duplicate=False))
     for name in names:
         layer = module.get_submodule(name)
@@ -63,5 +64,7 @@ def apply_lora(module: nn.Module, r: int, alpha: float, targets: str, generator:
 
 def merged_weight(weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scaling: float) -> torch.Tensor:
     """`weight` + `scaling` * B @ A (peft's `get_delta_weight`), in float64 (no TF32, whatever the global setting),
-    returned in `weight`'s dtype."""
-    return (weight.double() + (b.double() @ a.double()) * scaling).to(weight.dtype)
+    returned in float32 or `weight`'s dtype if wider: a bf16 base would round away a delta below its precision, which
+    training kept (the adapters run beside the frozen weight)."""
+    out = torch.promote_types(weight.dtype, torch.float32)
+    return (weight.double() + (b.double() @ a.double()) * scaling).to(out)

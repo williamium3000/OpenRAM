@@ -478,6 +478,20 @@ def test_adapters_without_gradient_raise_if_all_listed_if_some(tmp_path, capsys)
     assert "not trained: ['obs_encoder.0']" in capsys.readouterr().out
 
 
+def test_resume_with_parameters_that_never_got_a_gradient(tmp_path):
+    """Adapters outside the loss's graph have no optimizer state: the resumed run must not expect any."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    lora = {"r": 2, "alpha": 2, "targets": "obs_encoder.0,denoiser.2"}
+    groups = {"denoiser": 2e-3}  # (two param groups: torch 2.7 loads them group by group, wanting every state)
+    args, policy, processor, data = toy_recipe.recipe(str(a), max_steps=4, lora=lora, lr_groups=groups)
+    train(args, _BypassingToy(policy.config), processor, data)
+    for steps in (2, 4):
+        args, policy, processor, data = toy_recipe.recipe(str(b), max_steps=steps, lora=lora, lr_groups=groups)
+        train(args, _BypassingToy(policy.config), processor, data)  # the second resumes from b/ckpt/step_000002
+    keys = ("step", "loss", "grad_norm")
+    assert [[m[k] for k in keys] for m in _metrics(b)] == [[m[k] for k in keys] for m in _metrics(a)]
+
+
 def test_train_modules_without_gradient_raise(tmp_path):
     args, policy, processor, data = toy_recipe.recipe(
         str(tmp_path / "run"), max_steps=2, train_modules=("obs_encoder",)

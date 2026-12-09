@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
+from torch.distributed.checkpoint.filesystem import FileSystemReader
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
@@ -81,10 +82,17 @@ def load_checkpoint(
 ) -> dict:
     """Restore the training state saved by `save_checkpoint` (`ema` in place); return its `trainer_state.json`."""
     state = _state(policy, optimizer, ema)
+    # A parameter that never got a gradient (outside the loss's graph) has no optimizer state: keep it without one, as
+    # in the run that saved it (its fresh state stands in while loading: torch 2.7 wants every trainable parameter's).
+    saved = FileSystemReader(path / "dcp").read_metadata().state_dict_metadata
+    optim = state["optim"]["state"]
+    absent = {n: optim.pop(n) for n, s in list(optim.items()) if any(f"optim.state.{n}.{k}" not in saved for k in s)}
     load(state, checkpoint_id=path / "dcp")
     # Frozen parameters are absent; `load` already raised if a trainable one was missing.
     set_model_state_dict(policy, state["model"], options=StateDictOptions(ignore_frozen_params=True, strict=False))
-    set_optimizer_state_dict(policy, optimizer, state["optim"], options=_OPTIONS)
+    set_optimizer_state_dict(policy, optimizer, {**state["optim"], "state": optim | absent}, options=_OPTIONS)
+    for name in absent:
+        optimizer.state.pop(policy.get_parameter(name))
     rng = torch.load(path / f"rng_rank{dist.get_rank()}.pt", weights_only=False)
     random.setstate(rng["python"])
     np.random.set_state(rng["numpy"])
@@ -104,7 +112,7 @@ def export_policy(
     """Write `policy` (trainable weights, sharded or replicated, cast to the compute `dtype` if given; those named in
     `float32`, the ones the policy computes in float32, stay float32) and `processor` for `from_pretrained`. A tied weight (one parameter under several names) is written once, under the name safetensors'
     `save_model` keeps (the first in sorted order), as `save_pretrained` writes it. LoRA adapters are written merged
-    into their layers' weights."""
+    into their layers' weights, in float32 (see `merged_weight`)."""
     trainable = {n for n, p in policy.named_parameters(remove_duplicate=False) if p.requires_grad}
     names: dict[int, list[str]] = {}
     for name, value in policy.state_dict(keep_vars=True).items():
@@ -119,8 +127,8 @@ def export_policy(
             continue
         value = full(value)
         if name.endswith(".weight") and (m := loras.get(name.removesuffix(".weight"))) is not None:
-            value = merged_weight(value, full(m.lora_A.weight), full(m.lora_B.weight), m.scaling)
-        if name in trainable and dtype is not None and name not in float32:
+            value = merged_weight(value, full(m.lora_A.weight), full(m.lora_B.weight), m.scaling)  # (float32)
+        elif name in trainable and dtype is not None and name not in float32:
             value = value.to(dtype)
         if dist.get_rank() == 0:
             weights[name] = value.detach().to("cpu", copy=True).contiguous()
