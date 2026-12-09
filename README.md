@@ -20,7 +20,7 @@ trainer; R = trained from scratch with OpenRAM (success %, the reference's proto
 | StarVLA QwenOFT (Qwen3-VL-4B) | LIBERO | ✓ | ✓ | 97.70 vs 98.05 (released) | `docs/models/starvla.md` |
 | LeWM | PushT, TwoRoom, Reacher, Cube | ✓ | ✓ | 96.0 vs 96.0 (PushT) | on `main` |
 | VLA-0 | LIBERO | ✓ | ✓ | training | `docs/models/vla0.md` |
-| SimVLA | LIBERO | ✓ | ✓ | training | `docs/models/simvla.md` |
+| SimVLA | LIBERO | ✓ | ✓ | 98.05 vs 98.6 (released: 97.75, same harness) | `docs/models/simvla.md` |
 | SmolVLA | LIBERO | ✓ | ✓ | 73.75 (released: 68.5, same harness) | on `main` |
 | StarVLA WanOFT (Wan2.2-5B) | LIBERO | ✓ (93.25 both sides) | ✓ (1 GPU, cut DiT) | – | `docs/models/starvla.md` |
 | GR00T N1.7 | LIBERO | ✓ | ✓ (1 + 2 GPUs) | not run | `docs/models/gr00t.md` |

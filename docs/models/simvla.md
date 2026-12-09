@@ -91,9 +91,16 @@ the env's `done`. `run_eval_all.sh` runs the four suites in parallel, 50 trials 
 - Trainer additions used by the recipe: `lr_delays` (freeze_steps), `torch_clipping` (torch's `clip_grad_norm_` over the
   full gradients in parameter order, = their accelerate / DDP clipping).
 
-## Training recipe for a full reproduction (`recipes/simvla_libero.py`, prepared, not run)
+## Training recipe for a full reproduction (`recipes/simvla_libero.py`)
 Their large recipe as above: 4 ranks x 64, 200,000 steps (the release is step 150,000: evaluate the 150k export),
 saves every 10,000; float32 + bf16 autocast; `SimVLAStream` order; jitter in the processor; seed 0 + rank.
+
+Run (4 x RTX PRO 6000, 2026-12), evaluated with our harness, 500 episodes per suite. Spatial / object / goal / 10 /
+average:
+- step 150,000: 98.2 / 99.0 / 97.8 / 97.2 / **98.05**;
+- step 200,000: 98.6 / 98.0 / 97.0 / 96.4 / **97.75**.
+
+The release scores 97.75 in the same harness (97.65 in theirs; reported: 98.6; see the parity results).
 
 ## Parity results
 1. **Open loop** (`scripts/parity/simvla.py`, envs/simvla_ref, <host>, 2026-11-30): the reference server's `infer` vs
@@ -104,9 +111,12 @@ saves every 10,000; float32 + bf16 autocast; `SimVLAStream` order; jitter in the
    from a CPU `Generator(7)` per call) vs our `evaluate` with the SimVLA preset; 4 suites x 10 tasks x 2 trials:
    **3,182 / 3,182 policy calls identical** (both images, state, task, the returned chunk), **80 / 80 episodes same
    outcome** (74 / 80 successes on both sides) (CLOSED_LOOP_PASS; `runs/smol_simvla_cl_small`).
-3. **Full eval** (queued on <host> until a GPU is free, `runs/smol_simvla_full/<suite>/`): 50 trials per task (their
-   `run_eval_all.sh`); per suite the harness's reference and ours with the same noise (`compare.log`), and their own run
-   (`native/`: their noise, MSAA) for their numbers.
+3. **Full eval of the release** (<host>, 2026-12-09, `runs/simvla_released_eval/`): 50 trials per task (their
+   `run_eval_all.sh`), 500 episodes per suite. Spatial / object / goal / 10 / average:
+   - ours (`scripts/eval_libero.py --preset simvla`): 98.6 / 99.4 / 98.4 / 94.6 / **97.75**;
+   - their unchanged client and server, their own noise, MSAA (`native/`): 97.8 / 99.8 / 97.4 / 95.6 / **97.65**.
+
+   Both are below the reported 98.6 (one 2,000-episode average has a standard error of ~0.3).
 4. **Training steps, one GPU** (`scripts/parity/simvla_train.py`, <host>, 2026-11-30, **TRAIN_PARITY_PASS**): their
    training loop (accelerate bf16 mixed precision, `update_group_lrs`, `clip_grad_norm_` 1.0, AdamW over their three
    groups) vs `openram.trainer.train` (float32 FSDP2, the policy's bf16 autocast, `lr_groups` / `lr_delays`), from the
