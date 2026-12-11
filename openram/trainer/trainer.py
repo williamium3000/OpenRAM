@@ -64,6 +64,8 @@ class TrainingArguments:
     warmup_start: float | None = None  # first warmup LR factor instead (optax's warmup: 1 / (warmup + 1))
     lerobot_schedule: tuple[int, int] | None = None  # (warmup, decay) steps: LeRobot's CosineDecayWithWarmup instead
     # (linear from 1 / (warmup + 1), then cosine over the absolute step down to min_lr_ratio at `decay`, then flat)
+    lambda_linear: dict | None = None  # {warm_up_steps, cycle_lengths, f_start, f_max, f_min} (lists, one per cycle):
+    # imaginaire's LambdaLinearScheduler instead (Cosmos Policy): per cycle linear warmup, then linear to f_min
     lr_delays: dict[str, int] = dataclasses.field(default_factory=dict)  # parameter name (prefix) -> steps its LR
     # stays 0 at the start (SimVLA's `freeze_steps`); AdamW's moments still update
     max_grad_norm: float = 1.0  # math.inf: no clipping (the norm is still logged)
@@ -140,6 +142,21 @@ def lerobot_lr_multiplier(step: int, *, warmup: int, decay: int, min_ratio: floa
     step = min(step, decay)
     cosine_decay = 0.5 * (1 + math.cos(math.pi * step / decay))
     return (1 - min_ratio) * cosine_decay + min_ratio
+
+
+# Copied from cosmos-policy @18a2acc (Apache-2.0) cosmos_policy/_src/imaginaire/functional/lr_scheduler.py
+# LambdaLinearScheduler.schedule (+ LambdaWarmUpCosineScheduler2.find_in_interval)
+def lambda_linear_multiplier(
+    step: int, *, warm_up_steps: list, cycle_lengths: list, f_start: list, f_max: list, f_min: list
+) -> float:
+    """LR factor of the `step`-th update (0-based; its LambdaLR steps after each update): in cycle c (a step on a cycle's
+    last boundary still belongs to it), linear from f_start to f_max over the warmup, then linear to f_min at the end."""
+    cum = [0, *itertools.accumulate(cycle_lengths)]
+    c = next(i for i, end in enumerate(cum[1:]) if step <= end)
+    n = step - cum[c]
+    if n < warm_up_steps[c]:
+        return (f_max[c] - f_start[c]) / warm_up_steps[c] * n + f_start[c]
+    return f_min[c] + (f_max[c] - f_min[c]) * (cycle_lengths[c] - n) / (cycle_lengths[c] - warm_up_steps[c])
 
 
 def shard(
@@ -399,6 +416,8 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
             if args.lerobot_schedule is not None:
                 w, d = args.lerobot_schedule
                 mult = lerobot_lr_multiplier(step, warmup=w, decay=d, min_ratio=args.min_lr_ratio)
+            elif args.lambda_linear is not None:
+                mult = lambda_linear_multiplier(step, **args.lambda_linear)
             else:
                 mult = lr_multiplier(
                     step, warmup=warmup, total=total, min_ratio=args.min_lr_ratio, from_zero=args.hf_warmup,

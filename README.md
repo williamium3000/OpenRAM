@@ -23,9 +23,9 @@ trainer; R = trained from scratch with OpenRAM (success %, the reference's proto
 | SimVLA | LIBERO | ✓ | ✓ | 98.05 vs 98.6 (released: 97.75, same harness) | `docs/models/simvla.md` |
 | SmolVLA | LIBERO | ✓ | ✓ | 73.75 (released: 68.5, same harness) | on `main` |
 | StarVLA WanOFT (Wan2.2-5B) | LIBERO | ✓ (93.25 both sides) | ✓ (1 GPU, cut DiT) | – | `docs/models/starvla.md` |
-| GR00T N1.7 | LIBERO | ✓ | ✓ (1 + 2 GPUs) | not run | `docs/models/gr00t.md` |
+| GR00T N1.7 | LIBERO | ✓ | ✓ (1 + 2 GPUs) | 97.0 vs 97.0 (released: 97.25, same protocol) | `docs/models/gr00t.md` |
 | Cosmos Policy | LIBERO | ✓ | ✓ (our trainer, 1 + 2 GPUs, optimizer included; deterministic) | not run | `docs/models/cosmos_policy.md` |
-| LingBot-VA | LIBERO-Long | ✓ | ✓ (2 GPUs; 1 GPU on 10 blocks; data per-bit) | not run (recipe + smoke ready; ~26 h on 8 A100) | `docs/models/lingbot_va.md` |
+| LingBot-VA | LIBERO-Long | ✓ | ✓ (2 GPUs; 1 GPU on 10 blocks; data per-bit) | 94.0 vs 98.5 (released: 96.0, same harness) | `docs/models/lingbot_va.md` |
 | DreamZero | DROID (open loop; sim needs Isaac Sim) | ✓ | ✓ (our trainer, 2 GPUs; deterministic, cut model) | – | `docs/models/dreamzero.md` |
 
 ## Fine-tuning modes

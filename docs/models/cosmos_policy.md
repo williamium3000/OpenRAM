@@ -177,21 +177,38 @@ ones value-function samples), bf16 as its `LowPrecisionCallback`, the same RNG s
     the RoPE angles, are not cast). `_dtype()` reads a root-unit parameter (the final layer's is a sharded float32
     master outside its unit's forward).
   - `CosmosPolicyProcessor(mode="train")` stacks samples already in the policy's input format (the reference
-    dataset's); the dataset pipeline itself is not ported.
-- Not covered: the LambdaLinear schedule (plain Python, constant lr here) and the reference's data pipeline.
+    dataset's).
+- Not covered here: the LambdaLinear schedule (constant lr) and the data pipeline; both checked separately (P below).
 
 **T status**: training steps bit-identical through `openram.trainer` on 1 and 2 GPUs, optimizer included (under the
 determinism settings above).
 
-## Full training run (P): recipe sketch, not launched
+## Full training run (P): recipe and data ready; blocked on the base checkpoint
 Reference: 64 H100 x batch 30 = 1920, 40k steps (~48 h), FusedAdam lr 1e-4, LambdaLinear (warm-up 1k, to 0.3 at 30k,
-then 0.06), init from the gated base DiT. Sized to us (one 8 x A100-80GB node, shared): batch 30 / GPU with
-activation checkpointing (their `predict2_2b_720` selective checkpointing), no gradient accumulation -> **effective batch
-240** (deviation: 8x smaller; their README's 8-GPU variant reaches 1920 with `grad_accum_iter=8`, ~8x slower), the
-same lr and schedule in steps (deviation: no lr rescaling for the smaller batch), 40k steps; judged against 98.5 with
-their protocol (3 seeds 195 / 196 / 197, 50 trials). Blockers / work before launching: (1) access to
-`nvidia/Cosmos-Predict2-2B-Video2World` (gated; request it on the Hub) for the init; (2) the training data pipeline in
-openram (the LIBERO-Cosmos-Policy hdf5 demos + lazily loaded rollouts, 50 / 50 demo / rollout and world-model /
-value-function sampling, MC returns, the "stronger" image augmentation; the processor's `train` mode only stacks
-ready samples); (3) the recipe's trainer settings from T: `te_adam`, `torch_clipping` + `clip_dtype="bfloat16"`,
-`cast_forward_inputs=False`, wd 0.1, betas 0.9 / 0.99, and the LambdaLinear schedule (not in our trainer yet).
+then 0.06), init from the gated base DiT (`nvidia/Cosmos-Predict2-2B-Video2World`, `model-480p-16fps.pt`, loaded with
+`load_ema_to_reg=True`).
+- **Data** (`openram/models/cosmos_policy/dataset_cosmos_policy.py`, `CosmosLiberoDataset`): a port of its
+  `LIBERODataset` with the config's arguments (demos + rollouts half and half, world-model / value-function samples,
+  MC returns, the "stronger" augmentation, the epoch layout `[demos][successes][failures]` with each part cycled to its
+  count; files in `os.walk` order as theirs). Images are decoded per sample (theirs: every demo decoded into RAM).
+  **Data parity** (`scripts/parity/cosmos_policy_data.py`, <host>, 2026-12-11, CPU, **DATA_PARITY_PASS**): the
+  reference dataset on the whole set vs ours: the same length (1,101,252) and part counts (550,626 / 275,313 /
+  275,313 samples from 275,313 demo, 275,313 successful and 62,506 failed rollout steps), the same (file, demo, step)
+  at every index; 750 samples (250 per part: spread, the parts' ends, episode ends) with Python's and torch's RNGs
+  seeded alike: all 8 keys bit-identical after each side's collation (theirs `default_collate` + the bf16 cast); the
+  release's statistics and T5 table equal the dataset's.
+- **Schedule**: `TrainingArguments.lambda_linear` (imaginaire's `LambdaLinearScheduler` copied); every update's lr equal
+  to theirs through `LambdaLR` (tests/trainer/test_schedule.py; step 30,000 still 0.3, then 0.06).
+- **Recipe** (`recipes/cosmos_policy_libero.py`, `run/cosmos_policy_libero.sh`, envs/cosmos_parity): the T settings
+  (`te_adam`, `torch_clipping` + `clip_dtype="bfloat16"`, `cast_forward_inputs=False`, wd 0.1, betas (0.9, 0.99)) +
+  the schedule, seed 0 + rank, 12 workers, 40k steps of a global 1,920 as GPUs x passes of 30 (`micro_batch`; on
+  8 GPUs: 8 passes per step, ~8x the reference's per-GPU work per step). Differences: our sampler reshuffles each
+  epoch (theirs never calls `set_epoch`: every epoch in the same order) and seeds its workers per pass.
+- **Eval**: `scripts/eval_libero.py --model cosmos_policy --preset cosmos --seed {195,196,197}` (the closed-loop parity's
+  settings: env seed 0 reseeded every step, 10 no-ops, 220 / 280 / 300 / 520, 256x256, chunk 16 open loop, raw
+  actions); the run script evaluates all four suites for the three seeds.
+- **Blocker**: our token has no access to the gated base repo (403); request it on the Hub. Then: convert the base
+  (the DiT from its EMA weights, as `load_ema_to_reg`, + the Wan2.1 VAE) to `~/openram/runs/cosmos_base/policy`
+  (the recipe's default `init`; converter not written: the checkpoint's keys are unknown until access), a smoke run
+  from the release (`init=.../cosmos_convert/policy`) for memory (30 per pass without activation checkpointing) and
+  throughput, then the cost of 40k x 1,920 on our GPUs decides between the full batch and a smaller one.

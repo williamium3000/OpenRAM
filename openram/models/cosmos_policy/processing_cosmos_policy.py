@@ -12,8 +12,8 @@
   it): min / max to [-1, 1] in float64, then bf16. Actions back from [-1, 1] as the reference's numpy (float32, then
   float64 with the stats).
 - Text: T5-11B embeddings [512, 1024] looked up by instruction in the released table (`libero_t5_embeddings.pkl`).
-- Training (`mode="train"`): samples already in the policy's input format (`TRAIN_KEYS`, from the reference's LIBERO
-  dataset: scripts/parity/cosmos_policy_train*.py), stacked; the dataset pipeline itself is not ported.
+- Training (`mode="train"`): samples already in the policy's input format (`TRAIN_KEYS`: `CosmosLiberoDataset`'s, the
+  reference dataset's), stacked.
 """
 
 from __future__ import annotations

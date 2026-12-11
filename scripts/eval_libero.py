@@ -53,6 +53,14 @@ task as their README), bf16, everything in envs/gr00t_ref (their package and LIB
   CUDA_VISIBLE_DEVICES=0 OPENRAM_ROOT=~/openram PYTHONPATH=. ~/openram/envs/gr00t_ref/bin/sim-python scripts/eval_libero.py \
       --model gr00t --ckpt ~/openram/models/nvidia/GR00T-N1.7-LIBERO/libero_10 --suites libero_10 \
       --base-vlm ~/openram/models/nvidia/Cosmos-Reason2-2B --run-dir ~/openram/runs/<exp>
+`--model cosmos_policy` evaluates a converted `nvidia/Cosmos-Policy-LIBERO-Predict2-2B` (`convert_release`) or our
+export with Cosmos Policy's LIBERO eval (`--preset cosmos`: env seed 0 with its per-step reseeding, 10 no-op steps,
+220 / 280 / 300 / 520, 256x256 renders; the 16-action chunk run open loop, raw float64 env actions; `--seed` is its
+`--seed`, the sampler noise, default 195; LIBERO.md: 195 / 196 / 197), bf16 with TF32, simulator in envs/cosmos_ref
+(docs/models/cosmos_policy.md):
+  CUDA_VISIBLE_DEVICES=0 OPENRAM_ROOT=~/openram PYTHONPATH=. ~/openram/envs/cosmos_parity/bin/python \
+      scripts/eval_libero.py --model cosmos_policy --preset cosmos --seed 195 \
+      --ckpt ~/openram/runs/cosmos_convert/policy --run-dir ~/openram/runs/<exp>
 """
 
 from __future__ import annotations
@@ -85,9 +93,10 @@ SEED = 42  # both references: configs/train.yaml `seed`
 # LIBERO-Plus: + "_plus". Replan: configs/sim_libero.yaml; openpi's examples/libero/main.py; VLA-0 ensembles every step.
 SIM_ENVS = {"fast_wam": "libero", "image_wam": "imagewam_eval", "pi05": "pi05_libero", "vla0": "vla0_ref",
             "starvla": "starvla_libero", "smolvla": "smolvla_ref", "simvla": "simvla_libero",
-            "lingbot_va": "starvla_libero"}  # fmt: skip
+            "lingbot_va": "starvla_libero", "cosmos_policy": "cosmos_ref"}  # fmt: skip
 REPLAN = {"fast_wam": 10, "image_wam": 10, "pi05": 5, "vla0": 1, "starvla": 8, "smolvla": 1, "simvla": 5,
-          "lingbot_va": 16}  # fmt: skip
+          "lingbot_va": 16, "cosmos_policy": 16}  # fmt: skip
+COSMOS_NOISE_SEED = 195  # its LIBERO.md command's first --seed
 LINGBOT_SEED, LINGBOT_STEPS_WAIT, LINGBOT_MAX_STEPS = 42, 5, {"libero_10": 795}  # its client: 5 no-ops, timestep < 800
 
 
@@ -305,6 +314,20 @@ def load_lingbot_va(ckpt: str) -> tuple[Any, Any, dict]:
     return policy.to("cuda").eval(), processor, params
 
 
+def load_cosmos_policy(ckpt: str, noise_seed: int) -> tuple[Any, Any, dict]:
+    """A converted release or our export, bf16, the sampler noise from `noise_seed` (the reference's --seed); TF32 on
+    (its model loader) and deterministic cuDNN (its DETERMINISTIC eval)."""
+    from openram.models.auto import AutoPolicy, AutoProcessor
+
+    torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
+    policy, processor = AutoPolicy.from_pretrained(ckpt, dtype=torch.bfloat16), AutoProcessor.from_pretrained(ckpt)
+    policy.config = dataclasses.replace(policy.config, noise_seed=noise_seed)
+    params = {"ckpt": ckpt, "policy": "cosmos_policy", "dtype": "bf16", "tf32": True, "noise_seed": noise_seed,
+              "num_steps": policy.config.num_steps, "torch": torch.__version__}  # fmt: skip
+    return policy.to("cuda").eval(), processor, params
+
+
 def load_gr00t(ckpt: str, base_vlm: str | None) -> tuple[Any, Any, dict]:
     """A released GR00T N1.7 checkpoint (with the base VLM folder) or our export, bf16 as stored."""
     from openram.models.auto import AutoPolicy, AutoProcessor
@@ -330,7 +353,7 @@ def evaluate(policy, processor, params: dict, args: argparse.Namespace, tasks: l
         size = (policy.config.vision.image_size,) * 2
     elif args.model == "vla0":
         size = (policy.config.frame_size,) * 2
-    elif args.model in ("starvla", "smolvla"):
+    elif args.model in ("starvla", "smolvla", "cosmos_policy"):
         size = (256, 256)  # the client's render size / LeRobot's; the processor / model resizes
     elif args.model == "simvla":
         size = (224, 224)  # the client's resize_with_pad of the 256x256 renders (PIL bilinear)
@@ -341,10 +364,10 @@ def evaluate(policy, processor, params: dict, args: argparse.Namespace, tasks: l
         num_trials=args.num_trials, seed=args.seed, replan_steps=args.replan_steps, image_size=size,
         num_workers=args.num_workers, python=f"{os.environ['OPENRAM_ROOT']}/envs/{args.sim_env}/bin/sim-python",
         run_dir=args.run_dir, params=params | {"libero_plus": categories is not None}, categories=categories,
-        num_steps_wait=args.num_steps_wait, max_steps=args.max_steps, raw_actions=args.model in ("pi05", "vla0", "smolvla", "simvla", "lingbot_va"),
+        num_steps_wait=args.num_steps_wait, max_steps=args.max_steps, raw_actions=args.model in ("pi05", "vla0", "smolvla", "simvla", "lingbot_va", "cosmos_policy"),
         episodes_per_env=args.episodes_per_env, noise_per_episode=args.model in ("pi05", "smolvla", "simvla"),
         device_noise=args.model in ("starvla", "lingbot_va"), lerobot=args.preset == "lerobot",
-        lingbot=args.preset == "lingbot",
+        lingbot=args.preset == "lingbot", reseed=args.preset == "cosmos",
     )  # fmt: skip
 
 
@@ -352,7 +375,18 @@ def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--model",
-        choices=["fast_wam", "image_wam", "pi05", "vla0", "starvla", "smolvla", "simvla", "lingbot_va", "gr00t"],
+        choices=[
+            "fast_wam",
+            "image_wam",
+            "pi05",
+            "vla0",
+            "starvla",
+            "smolvla",
+            "simvla",
+            "lingbot_va",
+            "gr00t",
+            "cosmos_policy",
+        ],
         required=True,
     )
     ap.add_argument("--ckpt", required=True, help="a released .pt, or our trainer's policy/step_* export")
@@ -371,12 +405,13 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, help=f"env seed and per-call noise seed (default {SEED})")
     ap.add_argument("--num-steps-wait", type=int, help=f"no-op steps after reset (default {libero.NUM_STEPS_WAIT})")
     ap.add_argument("--max-steps", nargs="+", metavar="SUITE=N", help="max policy steps per suite (default: SUITES)")
-    ap.add_argument("--preset", choices=["openpi", "vla0", "lerobot", "simvla", "lingbot"], help="openpi's env side instead of the defaults: seed 7, 10 "
+    ap.add_argument("--preset", choices=["openpi", "vla0", "lerobot", "simvla", "lingbot", "cosmos"], help="openpi's env side instead of the defaults: seed 7, 10 "
                     "no-op steps, its max steps (not with --seed / --num-steps-wait / --max-steps); vla0: the same, with "
                     "a fresh env every 5 episodes (its launch: one process per task and 5 init states); lerobot: "
                     "LeRobot v0.4.0's (seed 1000 + trial, its reset, 280 / 280 / 300 / 520); simvla: openpi's with "
                     "800 / 800 / 800 / 900; lingbot: LingBot-VA's client (128x128 renders, every step's frames to the "
-                    "policy, 5 no-ops, timestep < 800, a fresh env per episode, seeded with 42)")  # fmt: skip
+                    "policy, 5 no-ops, timestep < 800, a fresh env per episode, seeded with 42); cosmos: Cosmos Policy's (env "
+                    "seed 0 reseeded every step, 10 no-ops, openpi's max steps; --seed = its sampler noise seed)")  # fmt: skip
     ap.add_argument("--episodes-per-env", type=int, help="a fresh (re-seeded) env every N episodes of a task")
     ap.add_argument("--num-workers", type=int, default=20)
     ap.add_argument("--sim-env", help="conda env (with sim-python) the simulator workers run in; default: SIM_ENVS")
@@ -419,6 +454,11 @@ def main() -> None:
             ap.error("--preset lingbot sets --seed / --num-steps-wait / --max-steps")
         args.seed, args.num_steps_wait, args.max_steps = LINGBOT_SEED, LINGBOT_STEPS_WAIT, LINGBOT_MAX_STEPS
         args.episodes_per_env = 1
+    elif args.preset == "cosmos":
+        if args.model != "cosmos_policy" or args.num_steps_wait is not None or args.max_steps is not None:
+            ap.error("--preset cosmos is --model cosmos_policy's; it sets --num-steps-wait / --max-steps")
+        args.noise_seed = COSMOS_NOISE_SEED if args.seed is None else args.seed
+        args.seed, args.num_steps_wait, args.max_steps = 0, 10, libero.OPENPI_MAX_STEPS
     elif args.preset in ("openpi", "vla0"):
         if any(x is not None for x in explicit):
             ap.error("--preset openpi sets --seed / --num-steps-wait / --max-steps")
@@ -441,6 +481,10 @@ def main() -> None:
         loaded = load_simvla(args.ckpt, args.base_vlm)
     elif args.model == "lingbot_va":
         loaded = load_lingbot_va(args.ckpt)
+    elif args.model == "cosmos_policy":
+        if args.preset != "cosmos":
+            ap.error("--model cosmos_policy runs with --preset cosmos")
+        loaded = load_cosmos_policy(args.ckpt, args.noise_seed)
     elif args.model == "image_wam":
         load = load_image_wam_trained if Path(args.ckpt).is_dir() else load_image_wam  # our export / released .pt
         loaded = load(args.ckpt, args.text_len or (128 if args.libero_plus else 512))

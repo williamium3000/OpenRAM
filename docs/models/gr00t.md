@@ -162,14 +162,14 @@ parity does (driver in runs/gr00t_eval_check/), without MSAA (`PYTHONPATH=.:scri
 2. E closed loop: done, all four suites identical call by call (runs/gr00t_cl/{libero_10b,libero_goal,libero_object,
    libero_spatial}/).
 3. T: done (one GPU and two GPUs, 4 steps; runs/gr00t_train1, runs/gr00t_train2).
-4. P: recipe, data parity and a smoke run done (below); the full runs are not launched.
+4. P: done, the four suites trained with the recipe (below): 97.0 average vs reported 97.0.
 
 ## Open items
 - The tiny CPU test's overfit check is relaxed (lr 1e-3, 8 Euler steps, action error drop >= 30 %; it reaches ~40 %
   in 1500 steps): the head learns, but slower than StarVLA's QwenGR00T tiny head.
 - Training samples past an episode end (their loader never draws them) are edge-padded and masked out of the loss.
 
-## P: recipe (`recipes/gr00t_libero.py`, `run/gr00t_libero.sh`; not launched)
+## P: recipe (`recipes/gr00t_libero.py`, `run/gr00t_libero.sh`)
 Their README fine-tune, one suite per run: from `nvidia/GR00T-N1.7-3B` (VLM frozen; projectors + DiT + vlln + VL
 self-attention trained, float32 masters, bf16, TF32), 20k steps x 640 (8 GPUs x 80; fewer GPUs: passes of 80), AdamW
 lr 1e-4, wd 1e-5 on transformers' groups (`hf_weight_decay`), cosine with 5 % warmup (`hf_warmup`), DeepSpeed clipping
@@ -203,3 +203,17 @@ runs/gr00t_smoke): the base checkpoint loads strictly; loss 1.234 (step 10) -> 1
 A100s (~43 GPU-hours), ~170 GPU-hours for the four suites; plus the eval (20 episodes x 10 tasks, ~15-25 min per suite
 on one GPU). Judged against 97.65 / 97.5 / 98.45 / 94.35 (the released checkpoints came from internal code: 16 GPUs x 64,
 18k-26k steps, an internal base, so the README recipe is the target).
+
+**Runs** (<host>, 2026-12-06 to 12-11, `runs/gr00t_libero_<suite>`): the recipe as above, 20k steps each; libero_10,
+libero_object and libero_goal on 2 GPUs (passes of 80), libero_spatial on 4 GPUs to step 13,000 then resumed on 2 (the
+same 640 samples per step: the sampler's order depends on the global batch only). Final exports evaluated with GR00T's
+eval at 20 episodes per task (`run/gr00t_libero.sh`), the released checkpoints with the same protocol
+(`runs/gr00t_released_eval`):
+
+| | spatial | object | goal | 10 | average |
+|---|---|---|---|---|---|
+| ours (step 20,000) | 100.0 (200 / 200) | 98.0 (196 / 200) | 98.5 (200 / 203) | 91.6 (185 / 202) | **97.0** |
+| released, same protocol | 100.0 (201 / 201) | 99.5 (201 / 202) | 100.0 (201 / 201) | 89.5 (179 / 200) | 97.25 |
+| reported (README) | 97.65 | 98.45 | 97.5 | 94.35 | 97.0 |
+
+(About 200 episodes per suite: a standard error of ~1-2 points on libero_10, ~0.5 on the others.)

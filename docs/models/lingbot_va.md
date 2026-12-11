@@ -176,7 +176,7 @@ reference only says "the official instructions"), for both sides.
      (c) `load_release` replaced the meta VAE by a real one after `post_init` froze it, leaving it trainable (no
      gradients, so no numeric effect; it was logged and kept fp32 masters): it is frozen now.
 
-## Full training run (P): recipe ready, not launched
+## Full training run (P): 94.0 vs the release's 96.0 in the same harness (reported 98.5)
 - Reference recipe (`va_libero_train_cfg.py`, `run_va_posttrain.sh` with NGPU=8): init `robbyant/lingbot-va-base`
   (rev `68b7bc1`; only the transformer differs from the release: UMT5, VAE and tokenizer files have the same hashes),
   the released LIBERO-Long latent set (500 episode segments), 5000 optimizer steps of 8 GPUs x 1 segment x 10
@@ -205,5 +205,9 @@ reference only says "the official instructions"), for both sides.
   -> 0.119, video 0.170 -> 0.138); 58.5 GB peak per GPU; 1.06 segments / s on 2 GPUs (0.53 per GPU).
 - **Cost of the full run**: 400k segment passes at ~0.53 / s per A100 = ~210 A100-hours: **~26 h on 8 A100-80GB** (the
   reference's layout; 10 passes per GPU per step, ~20 s per step), ~53 h on 4, ~105 h on 2; the full model fits 2 GPUs
-  (58.5 GB). Plus the LIBERO-Long eval, ~15 A100-hours (500 episodes, one GPU; less split over GPUs). Not launched.
+  (58.5 GB). Plus the LIBERO-Long eval, ~15 A100-hours (500 episodes, one GPU; less split over GPUs).
 - Eval: `scripts/eval_libero.py --model lingbot_va --preset lingbot --suites libero_10` (500 episodes).
+- **Run** (<host>, 4 A100s, 2026-12-08/09, `runs/lingbot_va_libero`: the recipe, 5000 steps of a global 80 as 4 GPUs x
+  20 passes): LIBERO-Long **94.0** (470 / 500). The release with the same eval (`runs/lingbot_released_eval`, tasks
+  0-4 and 5-9 on two GPUs): **96.0** (480 / 500; 97.6 / 94.4 per half); reported 98.5; issue #121's from-scratch
+  run 77.8.

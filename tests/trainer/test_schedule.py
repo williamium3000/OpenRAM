@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 
-from openram.trainer.trainer import lr_multiplier
+from openram.trainer.trainer import lambda_linear_multiplier, lr_multiplier
 
 
 # Copied from FastWAM src/fastwam/trainer.py `Wan22Trainer._build_scheduler` (MIT), cosine branch.
@@ -70,3 +71,47 @@ def test_warmup_start_matches_optax_warmup_cosine_decay():
             step, warmup=warmup, total=decay_steps, min_ratio=end / peak, start=1 / (warmup + 1)
         )
         assert got == pytest.approx(expected, rel=1e-12)
+
+
+# Copied from cosmos-policy @18a2acc (Apache-2.0) cosmos_policy/_src/imaginaire/functional/lr_scheduler.py
+# (LambdaWarmUpCosineScheduler2.__init__ / find_in_interval, LambdaLinearScheduler.schedule), logging dropped.
+class _LambdaLinearScheduler:
+    def __init__(self, warm_up_steps, f_min, f_max, f_start, cycle_lengths):
+        self.lr_warm_up_steps, self.f_start, self.f_min, self.f_max = warm_up_steps, f_start, f_min, f_max
+        self.cycle_lengths = cycle_lengths
+        self.cum_cycles = np.cumsum([0] + list(self.cycle_lengths))  # noqa: RUF005
+
+    def find_in_interval(self, n):
+        interval = 0
+        for cl in self.cum_cycles[1:]:
+            if n <= cl:
+                return interval
+            interval += 1  # noqa: SIM113
+
+    def schedule(self, n):
+        cycle = self.find_in_interval(n)
+        n = n - self.cum_cycles[cycle]
+        if n < self.lr_warm_up_steps[cycle]:
+            return (self.f_max[cycle] - self.f_start[cycle]) / self.lr_warm_up_steps[cycle] * n + self.f_start[cycle]
+        return self.f_min[cycle] + (self.f_max[cycle] - self.f_min[cycle]) * (self.cycle_lengths[cycle] - n) / (
+            self.cycle_lengths[cycle] - self.lr_warm_up_steps[cycle]
+        )
+
+
+def test_lambda_linear_matches_imaginaire():
+    """Cosmos Policy's LIBERO schedule (`cosmos_predict2_2b_480p_libero`), through torch's LambdaLR as its trainer
+    runs it (stepped after each update): every update's lr identical."""
+    cfg = dict(warm_up_steps=[1000, 0], cycle_lengths=[30000, 100000000000000], f_start=[1e-6, 0.06],
+               f_max=[1.0, 0.06], f_min=[0.3, 0.06])  # fmt: skip
+    ref = _LambdaLinearScheduler(**cfg)
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=1e-4)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=[ref.schedule])
+    steps = {*range(0, 1003), *range(29990, 30010), 40000}
+    for step in range(max(steps) + 1):
+        if step in steps:
+            assert 1e-4 * lambda_linear_multiplier(step, **cfg) == optimizer.param_groups[0]["lr"], step
+        optimizer.step()
+        scheduler.step()
+    assert (
+        lambda_linear_multiplier(30000, **cfg) == pytest.approx(0.3) and lambda_linear_multiplier(30001, **cfg) == 0.06
+    )
