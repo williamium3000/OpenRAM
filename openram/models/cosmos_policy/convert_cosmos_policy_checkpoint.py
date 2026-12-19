@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import pickle
+import sys
 from pathlib import Path
 
 import torch
@@ -77,3 +78,12 @@ def convert_release(release_dir: str | Path, vae_path: str | Path, out_dir: str 
         text_embeddings=released_text_embeddings(release_dir / "libero_t5_embeddings.pkl"),
     )
     processor.save_pretrained(out_dir)
+
+
+def main(src: str, vae_path: str, out_dir: str) -> None:
+    """`src`: the release's folder, or a bare DiT `.pt` (the base model: policy only, no processor)."""
+    convert_policy(src, vae_path, out_dir) if src.endswith(".pt") else convert_release(src, vae_path, out_dir)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

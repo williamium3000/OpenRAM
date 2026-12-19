@@ -17,7 +17,7 @@ trainer; R = trained from scratch with OpenRAM (success %, the reference's proto
 | ImageWAM | LIBERO | ✓ | ✓ | 97.8 vs 98.4 | on `main` |
 | π0.5 | LIBERO | ✓ | ✓ | 96.75 vs 96.85 | on `main` |
 | ReconVLA | CALVIN ABC→D | ✓ | ✓ | 3.87 vs 3.95 | on `main` |
-| StarVLA QwenOFT (Qwen3-VL-4B) | LIBERO | ✓ | ✓ | 97.70 vs 98.05 (released) | `docs/models/starvla.md` |
+| StarVLA QwenOFT (Qwen3-VL-4B) | LIBERO | ✓ | ✓ | 97.75 at the release's step 50k (80k: 97.70) vs 98.05 (released) | `docs/models/starvla.md` |
 | LeWM | PushT, TwoRoom, Reacher, Cube | ✓ | ✓ | 96.0 vs 96.0 (PushT) | on `main` |
 | VLA-0 | LIBERO | ✓ | ✓ | 94.1 vs 94.7 (shipped videos: 94.65) | `docs/models/vla0.md` |
 | SimVLA | LIBERO | ✓ | ✓ | 98.05 vs 98.6 (released: 97.75, same harness) | `docs/models/simvla.md` |

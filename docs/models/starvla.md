@@ -13,8 +13,10 @@ released checkpoint; decided 2026-11-30: the trainer is shared, so P would mostl
 
 ## License (read first)
 - StarVLA code: MIT plus a nonstandard clause ("keep at least the two latest upstream StarVLA commits as separate",
-  rebase commit-message rule). Project rule P9: **no StarVLA code is copied into `openram/`**; we re-implement from
-  this spec. Their code runs only in the isolated reference env (`envs/starvla_ref`) to produce fixtures.
+  rebase commit-message rule; the LICENSE file itself is plain MIT, "Copyright (c) StarVLA Team"). Project rule P9:
+  **no StarVLA code is copied into `openram/`**; we re-implement from this spec. One exception, marked and attributed
+  in the release's THIRD_PARTY_NOTICES.md: the 3-line `safe_hash` in `openram/data/libero_ipec.py` (MIT). Their code
+  runs only in the isolated reference env (`envs/starvla_ref`) to produce fixtures.
 - Vendored inside StarVLA: real-stanford Diffusion Policy (MIT), OpenPI PaliGemma port (Apache), LeRobot ACT (Apache).
   We take those from their original upstreams, not from StarVLA.
 - Base weights: Qwen2.5-VL / Qwen3-VL (Qwen license per model), Cosmos-Predict2 (NVIDIA open model license),
@@ -377,7 +379,11 @@ starvla_parity with `envs/diffusers_0.37.1` (`pip install --no-deps --target`) f
   frozen), weight decay on every parameter, `is_resume` without a checkpoint (no resume), the head init (theirs
   differs between processes: the initial heads of 5 reference processes all differ; ours seeded), their checkpoints
   = the bf16 rounding of the masters.
-- Left: the full run (`recipes/starvla_libero.py`: 80k-step schedule, 8 x 16; eval the 50k and 80k exports).
+- The full run (P), `runs/starvla_libero_r1` (<host>; `recipes/starvla_libero.py`: 80k-step schedule, 8 x 16,
+  every frame): step 50,000 (the released checkpoint's step) **97.75**, step 80,000 97.70 (2,000 episodes each,
+  StarVLA's protocol) vs the released run's 98.05 in the same harness. `runs/starvla_libero_pause`
+  (`delete_pause_frames=True`, the frame set the shipped `dataset_statistics.json` counts): 97.85 at 50k, 98.05 at
+  80k — matching the release exactly, which supports the stale-step-cache reading of their statistics (Data).
 - WanOFT: one GPU, 4 steps (WanOFT parity result 3); multi-GPU and the data layer are shared with QwenOFT (results 4,
   5).
 
