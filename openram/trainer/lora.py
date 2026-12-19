@@ -24,12 +24,14 @@ class LoRALinear(nn.Linear):
     scaling: float
 
     # Adapted from peft 0.5.0 (Apache-2.0) tuners/lora.py Linear.forward: one adapter, not merged, no dropout; the
-    # output in F.linear's dtype, as nn.Linear's (peft casts it to the input's dtype: the same but under autocast)
+    # output in F.linear's dtype, as nn.Linear's (peft casts it to the input's dtype: the same but under autocast).
+    # The sum is out of place (peft's `+=`: the same values and dtype), as selective activation checkpointing may keep
+    # the base matmul's output: added to in place, torch raises if the kept tensor is the output itself (2-D inputs),
+    # and if it is a view (3-D inputs: the Cosmos DiT) the recomputation sees the delta twice, silently.
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         result = F.linear(x, self.weight, bias=self.bias)
         x = x.to(self.lora_A.weight.dtype)
-        result += self.lora_B(self.lora_A(x)) * self.scaling
-        return result
+        return (result + self.lora_B(self.lora_A(x)) * self.scaling).to(result.dtype)
 
 
 def apply_lora(module: nn.Module, r: int, alpha: float, targets: str, generator: torch.Generator | None) -> list[str]:

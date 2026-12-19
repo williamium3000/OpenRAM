@@ -108,3 +108,53 @@ def test_numpy_noise_matches_the_reference_draw(policy):
     policy.sample_actions(enc)
     noise = np.random.RandomState(7).standard_normal(enc["gt"].shape).astype(np.float32)
     assert torch.equal(captured["xt"], torch.from_numpy(noise) * 80.0)
+
+
+def test_dit_gradient_checkpointing_is_exact():
+    torch.manual_seed(0)
+    cfg = dataclasses.replace(TINY_DIT, model_channels=2048, num_heads=16)  # the RMSNorm backward: widths 2048, 128
+    net = CosmosPredict2DiT(cfg)
+    args = (
+        torch.randn(B, 16, 3, 4, 6),
+        torch.rand(B, 3),
+        torch.randn(B, L, 8),
+        torch.ones(B, 1, 3, 4, 6),
+        torch.zeros(B, 1, 8, 12),
+    )
+    grads = []
+    for ckpt in (False, True):
+        net.config = dataclasses.replace(cfg, gradient_checkpointing=ckpt)
+        net.zero_grad()
+        out = net(*args)
+        out.square().sum().backward()
+        grads.append((out.detach(), [p.grad.clone() for p in net.parameters() if p.grad is not None]))
+    assert torch.equal(grads[0][0], grads[1][0])
+    assert all(torch.equal(a, b) for a, b in zip(grads[0][1], grads[1][1], strict=True))
+
+
+def test_dit_checkpointing_keeps_the_reference_matmuls(monkeypatch):
+    """Its "predict2_2b_720": self-attention v / out, cross-attention q / k / v / out and MLP layer 1 are kept."""
+    from openram.models.backbone.cosmos_predict2 import dit
+
+    net = CosmosPredict2DiT(dataclasses.replace(TINY_DIT, model_channels=2048, num_heads=16))
+    names = {p.data_ptr(): n for n, p in net.named_parameters()}
+    saved = set()
+    make = dit.create_selective_checkpoint_contexts
+
+    def recording(policy):
+        def wrapped(ctx, func, *args, **kwargs):
+            out = policy(ctx, func, *args, **kwargs)
+            if out == dit.CheckpointPolicy.MUST_SAVE and not ctx.is_recompute:
+                saved.add(names[args[1].data_ptr()])
+            return out
+
+        return make(wrapped)
+
+    monkeypatch.setattr(dit, "create_selective_checkpoint_contexts", recording)
+    x = torch.randn(B, 16, 3, 4, 6)
+    net(
+        x, torch.rand(B, 3), torch.randn(B, L, 8), torch.ones(B, 1, 3, 4, 6), torch.zeros(B, 1, 8, 12)
+    ).sum().backward()
+    kept = ["self_attn.v_proj", "self_attn.output_proj", "cross_attn.q_proj", "cross_attn.k_proj", "cross_attn.v_proj",
+            "cross_attn.output_proj", "mlp.layer1"]  # fmt: skip
+    assert saved == {f"blocks.{i}.{m}.weight" for i in range(2) for m in kept}

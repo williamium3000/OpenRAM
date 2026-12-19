@@ -48,11 +48,11 @@ def released_text_embeddings(path: str | Path) -> dict[str, torch.Tensor]:
     return {k: v.reshape(v.shape[-2:]).cpu() for k, v in table.items()}
 
 
-def convert_release(release_dir: str | Path, vae_path: str | Path, out_dir: str | Path) -> None:
-    """`nvidia/Cosmos-Policy-LIBERO-Predict2-2B` + the Wan2.1 VAE -> `CosmosPolicy` + `CosmosPolicyProcessor` in
-    `out_dir`. Every policy weight must come from the files (the reference loads with strict=False)."""
-    release_dir, out_dir = Path(release_dir), Path(out_dir)
-    ckpt = torch.load(release_dir / "Cosmos-Policy-LIBERO-Predict2-2B.pt", map_location="cpu", weights_only=True)
+def convert_policy(ckpt_path: str | Path, vae_path: str | Path, out_dir: str | Path) -> CosmosPolicyConfig:
+    """A DiT checkpoint (the release, or the base `nvidia/Cosmos-Predict2-2B-Video2World` `model-480p-16fps.pt`: the
+    same keys and shapes) + the Wan2.1 VAE -> `CosmosPolicy` in `out_dir`. Every policy weight must come from the files
+    (the reference loads with strict=False)."""
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     vae = torch.load(vae_path, map_location="cpu", weights_only=True)
     config = CosmosPolicyConfig()
     with torch.device("meta"):
@@ -63,6 +63,14 @@ def convert_release(release_dir: str | Path, vae_path: str | Path, out_dir: str 
     policy = CosmosPolicy(config)
     policy.load_state_dict(sd, strict=True, assign=True)
     policy.save_pretrained(out_dir)
+    return config
+
+
+def convert_release(release_dir: str | Path, vae_path: str | Path, out_dir: str | Path) -> None:
+    """`nvidia/Cosmos-Policy-LIBERO-Predict2-2B` + the Wan2.1 VAE -> `CosmosPolicy` + `CosmosPolicyProcessor` in
+    `out_dir`."""
+    release_dir, out_dir = Path(release_dir), Path(out_dir)
+    config = convert_policy(release_dir / "Cosmos-Policy-LIBERO-Predict2-2B.pt", vae_path, out_dir)
     processor = CosmosPolicyProcessor(
         config,
         released_norm_stats(release_dir / "libero_dataset_statistics.json"),

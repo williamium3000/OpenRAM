@@ -19,12 +19,12 @@ trainer; R = trained from scratch with OpenRAM (success %, the reference's proto
 | ReconVLA | CALVIN ABC→D | ✓ | ✓ | 3.87 vs 3.95 | on `main` |
 | StarVLA QwenOFT (Qwen3-VL-4B) | LIBERO | ✓ | ✓ | 97.70 vs 98.05 (released) | `docs/models/starvla.md` |
 | LeWM | PushT, TwoRoom, Reacher, Cube | ✓ | ✓ | 96.0 vs 96.0 (PushT) | on `main` |
-| VLA-0 | LIBERO | ✓ | ✓ | training | `docs/models/vla0.md` |
+| VLA-0 | LIBERO | ✓ | ✓ | 94.1 vs 94.7 (shipped videos: 94.65) | `docs/models/vla0.md` |
 | SimVLA | LIBERO | ✓ | ✓ | 98.05 vs 98.6 (released: 97.75, same harness) | `docs/models/simvla.md` |
 | SmolVLA | LIBERO | ✓ | ✓ | 73.75 (released: 68.5, same harness) | on `main` |
 | StarVLA WanOFT (Wan2.2-5B) | LIBERO | ✓ (93.25 both sides) | ✓ (1 GPU, cut DiT) | – | `docs/models/starvla.md` |
 | GR00T N1.7 | LIBERO | ✓ | ✓ (1 + 2 GPUs) | 97.0 vs 97.0 (released: 97.25, same protocol) | `docs/models/gr00t.md` |
-| Cosmos Policy | LIBERO | ✓ | ✓ (our trainer, 1 + 2 GPUs, optimizer included; deterministic) | not run | `docs/models/cosmos_policy.md` |
+| Cosmos Policy | LIBERO | ✓ | ✓ (our trainer, 1 + 2 GPUs, optimizer included; deterministic) | deferred (recipe + data ready) | `docs/models/cosmos_policy.md` |
 | LingBot-VA | LIBERO-Long | ✓ | ✓ (2 GPUs; 1 GPU on 10 blocks; data per-bit) | 94.0 vs 98.5 (released: 96.0, same harness) | `docs/models/lingbot_va.md` |
 | DreamZero | DROID (open loop; sim needs Isaac Sim) | ✓ | ✓ (our trainer, 2 GPUs; deterministic, cut model) | – | `docs/models/dreamzero.md` |
 

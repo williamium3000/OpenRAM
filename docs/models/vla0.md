@@ -413,4 +413,19 @@ ensembling, binarized gripper) as parameters of `scripts/eval_libero.py` (`--mod
    all 4 ranks; reduced gradients 0 / 824 tensors identical, 24.60% of the values differ, relative L2 median 2.79e-3,
    max 8.59e-3; every element within the bound (ours max 0.730 × the bound, the reference's DDP 0.741); weights after
    step 1 260 / 824 identical, then drifting (losses apart from step 2, as run 1).
-   Still pending: the full 4-suite eval (eager, MSAA on; ~300 A100-hours) needs several GPUs.
+
+## Full training run (P): 94.1 vs the paper's 94.7 (the authors' shipped videos: 94.65)
+`runs/vla0_libero_r1` (<host>): the checkpoint's recipe as decided (global batch 64, lr 4e-5 constant, bf16 + AdamW,
+252,000 steps = the reference's 24 "epochs"; run on 4 GPUs x 16 as 2 passes of 8, the GATE_PASS configuration above,
+our seeding), then one eval of `policy/step_252000` per suite (eager, MSAA on, `--preset vla0`, 50 trials per task;
+finished 2026-12-18):
+
+| | spatial | object | goal | libero_10 | avg |
+|---|---|---|---|---|---|
+| ours (r1, step 252,000) | 97.8 | 98.4 | 95.6 | 84.6 | **94.1** |
+| authors' shipped videos (compiled) | 97.0 | 97.8 | 96.2 | 87.6 | 94.65 |
+| paper Table I | | | | | 94.7 |
+
+Within the target band (94.7 +- 1-2) on three suites and above the shipped run on two; the gap is libero_10
+(84.6 vs 87.6, task 8 "put both moka pots on the stove" 20 / 50). Not bit-reproducible by construction (4-rank
+reduction order, GATE_PASS above), so per-episode comparison is not meaningful here.

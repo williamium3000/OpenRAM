@@ -15,6 +15,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -42,6 +43,28 @@ class CosmosPredict2DiTConfig:
     timestep_scale: float = 1.0  # `MinimalV1LVGDiT`: timesteps are scaled before the embedding
     # The released 2B nets ran in bf16 with their RoPE position / frequency-range buffers cast to bf16 too.
     rope_buffers_dtype: str = "bfloat16"
+    # The reference's selective activation checkpointing (LIBERO: mode "predict2_2b_720") per block and final layer.
+    gradient_checkpointing: bool = True
+
+
+# Its `predict2_2B_720_context_fn` keeps, of a block's 16 matmuls, the outputs of self-attention v / out,
+# cross-attention q / k / v / out and the MLP's first layer (its 9th-15th: it runs the 6 AdaLN matmuls first) and
+# recomputes everything else (attention too: it saves only ops named "flash_attn", not torch's SDPA). Ours run each
+# AdaLN pair before its sublayer: the same matmuls are these (1-based) positions. In the final layer: nothing.
+_SAVED_MM = {5, 6, 9, 10, 11, 12, 15}
+
+
+def _predict2_2b_720():
+    count = {False: 0, True: 0}  # forward, recomputation
+
+    def policy(ctx, func, *args, **kwargs):
+        if func == torch.ops.aten.mm.default:
+            count[ctx.is_recompute] = count[ctx.is_recompute] % 16 + 1
+            if count[ctx.is_recompute] in _SAVED_MM:
+                return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.PREFER_RECOMPUTE
+
+    return create_selective_checkpoint_contexts(policy)
 
 
 def _fma(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
@@ -347,9 +370,15 @@ class CosmosPredict2DiT(nn.Module):
         lora = self.t_embedder(t_emb)
         emb = rms_norm(t_emb, self.t_embedding_norm.weight)
 
-        for block in self.blocks:
-            x = block(x, emb, crossattn_emb, rope, lora)
+        def run(module, *args):
+            if c.gradient_checkpointing and torch.is_grad_enabled():
+                return checkpoint(
+                    module, *args, use_reentrant=False, context_fn=_predict2_2b_720, preserve_rng_state=False
+                )
+            return module(*args)
 
-        x = self.final_layer(x, emb, lora)
+        for block in self.blocks:
+            x = run(block, x, emb, crossattn_emb, rope, lora)
+        x = run(self.final_layer, x, emb, lora)
         x = x.view(b, t // pt, h // p, w // p, p, p, pt, -1).permute(0, 7, 1, 6, 2, 4, 3, 5)
         return x.reshape(b, -1, t, h, w)

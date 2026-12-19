@@ -168,13 +168,16 @@ def ours(args) -> None:
     torch.manual_seed(SEED)
     np.random.seed(SEED)
     random.seed(SEED)
-    net_forward = policy.net.forward
 
-    def net_with_backend(*a, **kw):  # the DiT's attention only, as the reference's patch (its VAE keeps its SDPA)
-        with sdpa_kernel(BACKEND):
-            return net_forward(*a, **kw)
+    def with_sdpa(forward):  # the DiT's attention only, as the reference's patch (its VAE keeps its SDPA)
+        def wrapped(*a, **kw):  # per block: the activation checkpointing's recomputation runs it again
+            with sdpa_kernel(BACKEND):
+                return forward(*a, **kw)
 
-    policy.net.forward = net_with_backend
+        return wrapped
+
+    for block in policy.net.blocks:
+        block.forward = with_sdpa(block.forward)
     out = policy(**inputs)
     out.loss.backward()
     grads = {n.removeprefix("net."): p.grad.detach().cpu().clone() for n, p in policy.named_parameters()

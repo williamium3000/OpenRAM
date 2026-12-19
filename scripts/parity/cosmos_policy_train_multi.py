@@ -147,13 +147,16 @@ def ours(batches_file: str, out_dir: str, ckpt: str) -> None:
     if world == 1:  # the reference's one-GPU run has no FSDP units
         policy._fsdp_modules = ()
     processor = CosmosPolicyProcessor.from_pretrained(ckpt)
-    net_forward = policy.net.forward
 
-    def net_with_math_sdpa(*a, **kw):  # the DiT's attention only, as the reference's patch (its VAE keeps its SDPA)
-        with sdpa_kernel(SDPBackend.MATH):
-            return net_forward(*a, **kw)
+    def with_sdpa(forward):  # the DiT's attention only, as the reference's patch (its VAE keeps its SDPA)
+        def wrapped(*a, **kw):  # per block: the activation checkpointing's recomputation runs it again
+            with sdpa_kernel(SDPBackend.MATH):
+                return forward(*a, **kw)
 
-    policy.net.forward = net_with_math_sdpa
+        return wrapped
+
+    for block in policy.net.blocks:
+        block.forward = with_sdpa(block.forward)
     keys = {"video": "video", "text_embeddings": "t5_text_embeddings", "actions": "actions", "proprio": "proprio",
             "future_proprio": "future_proprio", "value": "value_function_return", "world_model":
             "world_model_sample_mask", "value_sample": "value_function_sample_mask"}  # fmt: skip

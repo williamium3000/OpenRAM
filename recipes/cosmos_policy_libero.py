@@ -42,7 +42,7 @@ def recipe(
     init: str = "~/openram/runs/cosmos_base/policy",
     data_dir: str = "~/openram/data/LIBERO-Cosmos-Policy",
     global_batch: int = GLOBAL_BATCH,
-    micro_batch: int = PASS,
+    micro_batch: int = PASS // 2,  # 30 per pass OOMed on an A100-80GB (docs/models/cosmos_policy.md, P: smoke)
     **overrides,
 ):
     world = dist.get_world_size()

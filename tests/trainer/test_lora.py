@@ -126,3 +126,45 @@ def test_merged_weight_keeps_a_delta_below_bf16_precision():
     a, b = torch.ones(1, 1), torch.full((1, 1), 2.0**-10)
     merged = merged_weight(weight, a, b, scaling=1.0)
     assert merged.dtype == torch.float32 and merged.item() == 1 + 2.0**-10
+
+
+def test_gradients_under_selective_checkpointing_that_keeps_the_base_matmul():
+    """The adapter's sum is out of place: a checkpointing policy may keep the base layer's output (Cosmos Policy's)."""
+    from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
+
+    def keep_matmuls():
+        save = {torch.ops.aten.mm.default, torch.ops.aten.addmm.default}
+        return create_selective_checkpoint_contexts(
+            lambda ctx, func, *a, **k: (
+                CheckpointPolicy.MUST_SAVE if func in save else CheckpointPolicy.PREFER_RECOMPUTE
+            )
+        )
+
+    torch.manual_seed(0)
+    net = _Net()
+    apply_lora(net, 2, 4.0, "q", torch.Generator().manual_seed(0))
+    for name in ("blocks.0.q", "blocks.1.q"):
+        torch.nn.init.normal_(_lora(net, name).lora_B.weight)
+    x = torch.randn(4, 8)
+    grads = []
+    for ckpt in (False, True):
+        net.zero_grad()
+        h = checkpoint(net.blocks, x, use_reentrant=False, context_fn=keep_matmuls) if ckpt else net.blocks(x)
+        net.head(h).square().sum().backward()
+        grads.append([p.grad.clone() for p in net.parameters() if p.grad is not None])
+    assert all(torch.equal(a, b) for a, b in zip(*grads, strict=True))
+
+
+def test_mixed_dtypes_round_as_peft_in_place_sum():
+    torch.manual_seed(0)
+    net = _Net().to(torch.bfloat16)
+    apply_lora(net, 2, 4.0, "q", torch.Generator().manual_seed(0))
+    layer = _lora(net, "blocks.0.q")
+    layer.lora_A.float()
+    layer.lora_B.float()
+    torch.nn.init.normal_(layer.lora_B.weight)
+    x = torch.randn(4, 8, dtype=torch.bfloat16)
+    expected = F.linear(x, layer.weight, layer.bias)
+    expected += layer.lora_B(layer.lora_A(x.float())) * layer.scaling  # peft's in-place sum
+    out = layer(x)
+    assert out.dtype == torch.bfloat16 and torch.equal(out, expected)

@@ -2,17 +2,20 @@
 
 Source: `NVlabs/cosmos-policy` @ `18a2acc` (2026-01-22, Apache-2.0; the only public history: the LIBERO checkpoint was
 released with it). Paths below are relative to `cosmos_policy/`; `_src/` vendors Cosmos-Predict2 (imaginaire).
+**Status: E and T bit-identical; the reproduction run (P) is deferred (user, 2026-12-13): recipe, data, base checkpoint
+and a smoke run are ready, see P.**
 Checkpoint: `nvidia/Cosmos-Policy-LIBERO-Predict2-2B` @ `cb689ec` (DiT `.pt`, `libero_dataset_statistics.json`,
 `libero_t5_embeddings.pkl`), trained on the 4 LIBERO suites jointly; reported 98.1 / 100 / 98.2 / 97.6 = **98.5**
 (spatial / object / goal / 10, 50 trials per task, average of seeds 195 / 196 / 197, H100). Base model:
-`nvidia/Cosmos-Predict2-2B-Video2World` (`model-480p-16fps.pt`), **gated: our HF token has no access** (needed only to
-train from the base model, P). Its tokenizer (`tokenizer/tokenizer.pth`) has the sha256 of `Wan-AI/Wan2.1-T2V-1.3B/
+`nvidia/Cosmos-Predict2-2B-Video2World` (`model-480p-16fps.pt`, gated; downloaded 2026-12-12, needed only for P). Its
+tokenizer (`tokenizer/tokenizer.pth`) has the sha256 of `Wan-AI/Wan2.1-T2V-1.3B/
 Wan2.1_VAE.pth` (`38071ab5...`), which we use. Ours: `openram/models/cosmos_policy`, `openram/models/backbone/
 cosmos_predict2` (DiT + Wan2.1 VAE encoder).
 
 ## Architecture (resolved config of `cosmos_predict2_2b_480p_libero[__inference_only]`, dumped from the reference)
 - **DiT** (`_src/predict2/networks/minimal_v4_dit.py` `MiniTrainDIT` + `minimal_v1_lvg_dit.py` `MinimalV1LVGDiT`):
-  28 blocks, 2048 channels, 16 heads x 128, MLP 8192 (GELU, no bias), AdaLN-LoRA (rank 256; shift / scale / gate per
+  28 blocks (selective activation checkpointing per block and on the final layer: `sac_config` mode `predict2_2b_720`),
+  2048 channels, 16 heads x 128, MLP 8192 (GELU, no bias), AdaLN-LoRA (rank 256; shift / scale / gate per
   latent frame for self-attn, cross-attn and MLP, plus a 2-chunk final layer), T5-11B cross-attention (512 x 1024, no
   projection), q / k RMSNorm (Transformer Engine) in both attentions, 3D RoPE on self-attention (head dim split
   44 t / 42 h / 42 w, h / w NTK extrapolation 3, **no fps modulation**), patch 1 x 2 x 2, inputs = 16 latent channels
@@ -81,11 +84,19 @@ generate_samples_from_batch`, `modules/cosmos_sampler.py`)
 - Optimizer: FusedAdam lr 1e-4, wd 0.1, betas (0.9, 0.99), eps 1e-8, bf16 params with fp32 master weights; grad clip
   1.0; LambdaLinear schedule: warm-up 1000 steps from 1e-6, linear to 0.3 at 30k, then 0.06 constant; FSDP (shard 8),
   batch 30 / GPU, 64 H100 = 1920, 40k steps (README; the HF card says 40k, the eval run note "chkpt45000"). EMA off.
-  Init: the base Video2World 480p 16 fps DiT (gated).
+  Init: meant to be the base Video2World 480p 16 fps DiT (gated), but see P: as shipped, its DCP checkpointer skips a
+  `.pt` `load_path`.
 
 ## Port (`openram/models/cosmos_policy`, `openram/models/backbone/cosmos_predict2`)
 - `CosmosPredict2DiT`: `MinimalV1LVGDiT` on the 2B path only (rope3d, AdaLN-LoRA, dense SDPA; no context parallelism,
-  checkpointing, NATTEN, KV cache). Transformer Engine's kernels re-expressed in torch, op for op: `rms_norm` (TE 2.2
+  NATTEN, KV cache). `gradient_checkpointing` (default on, as the reference): its `predict2_2b_720` selective
+  checkpointing on every block and the final layer, only under autograd: of a block's 16 matmuls keep self-attention
+  v / out, cross-attention q / k / v / out and MLP layer 1 (the reference counts matmuls with its 6 AdaLN ones first;
+  ours interleave them, so the same matmuls sit at other positions: a test pins the kept weights), recompute the rest
+  (attention outputs too: its rule saves only `flash_attn` ops), `preserve_rng_state=False`. Outputs and gradients
+  bit-identical to no checkpointing (test), LoRA adapters included (their sum is out of place: added in place to a kept
+  matmul output, the recomputation saw the delta twice; their extra matmuls shift the kept positions: memory only).
+  Transformer Engine's kernels re-expressed in torch, op for op: `rms_norm` (TE 2.2
   `rmsnorm_fwd_general_kernel`: per-lane sequential sums of squares in load order, butterfly over the 32 lanes) and
   `rope_apply` (TE's fused RoPE: float32 `x * cos + rotate_half(x) * sin` with the first product fused, i.e. an FMA),
   forward and backward (autograd functions re-expressing TE's backward kernels). Both are bit-identical to TE
@@ -182,11 +193,22 @@ ones value-function samples), bf16 as its `LowPrecisionCallback`, the same RNG s
 
 **T status**: training steps bit-identical through `openram.trainer` on 1 and 2 GPUs, optimizer included (under the
 determinism settings above).
+Re-checked 2026-12-13 (<host>, `~/openram/runs/cosmos_tsac`) with activation checkpointing on (first an `mm_only`
+policy): **TRAIN_PARITY_PASS on 1 and 2 GPUs** (the same losses, gradient norms, 567 / 567 gradients and masters every
+step); the parity scripts' math-SDPA patch wraps each block (the recomputation in the backward runs the block again,
+outside a `net.forward`-level context). Then with the reference's `predict2_2b_720` policy (our default; <host>,
+2026-12-13): **TRAIN_PARITY_PASS on 1 and 2 GPUs** again, all 3 steps. E open loop with the release re-converted by
+the refactored converter: 8 calls, all bit-identical (checkpointing is off without autograd).
 
-## Full training run (P): recipe and data ready; blocked on the base checkpoint
+## Full training run (P): deferred (user, 2026-12-13); recipe, data, base checkpoint and smoke ready
 Reference: 64 H100 x batch 30 = 1920, 40k steps (~48 h), FusedAdam lr 1e-4, LambdaLinear (warm-up 1k, to 0.3 at 30k,
-then 0.06), init from the gated base DiT (`nvidia/Cosmos-Predict2-2B-Video2World`, `model-480p-16fps.pt`, loaded with
-`load_ema_to_reg=True`).
+then 0.06), init (per the config) from the gated base DiT (`nvidia/Cosmos-Predict2-2B-Video2World`,
+`model-480p-16fps.pt`, `load_ema_to_reg=True`).
+- **Open question, the init** (code reading, 2026-12-13): the experiment's checkpointer is `DistributedCheckpointer`
+  (`_src/predict2/checkpointer/dcp.py`), whose `keys_to_resume_during_load` loads `load_path` only if it does *not*
+  end in `.pt`; the base is `hf://.../model-480p-16fps.pt`, so as shipped nothing is loaded ("Training from scratch.":
+  the net keeps `init_weights()`), and nothing else in the training path loads it. The released policy was
+  presumably trained from the base in NVIDIA's internal (DCP) setup. To settle before P (e.g. a reference run's log).
 - **Data** (`openram/models/cosmos_policy/dataset_cosmos_policy.py`, `CosmosLiberoDataset`): a port of its
   `LIBERODataset` with the config's arguments (demos + rollouts half and half, world-model / value-function samples,
   MC returns, the "stronger" augmentation, the epoch layout `[demos][successes][failures]` with each part cycled to its
@@ -201,14 +223,19 @@ then 0.06), init from the gated base DiT (`nvidia/Cosmos-Predict2-2B-Video2World
   to theirs through `LambdaLR` (tests/trainer/test_schedule.py; step 30,000 still 0.3, then 0.06).
 - **Recipe** (`recipes/cosmos_policy_libero.py`, `run/cosmos_policy_libero.sh`, envs/cosmos_parity): the T settings
   (`te_adam`, `torch_clipping` + `clip_dtype="bfloat16"`, `cast_forward_inputs=False`, wd 0.1, betas (0.9, 0.99)) +
-  the schedule, seed 0 + rank, 12 workers, 40k steps of a global 1,920 as GPUs x passes of 30 (`micro_batch`; on
-  8 GPUs: 8 passes per step, ~8x the reference's per-GPU work per step). Differences: our sampler reshuffles each
+  the schedule, seed 0 + rank, 12 workers, 40k steps of a global 1,920 as GPUs x passes of 15 (`micro_batch`; on
+  8 GPUs: 16 passes per step, ~8x the reference's per-GPU work per step). Differences: our sampler reshuffles each
   epoch (theirs never calls `set_epoch`: every epoch in the same order) and seeds its workers per pass.
 - **Eval**: `scripts/eval_libero.py --model cosmos_policy --preset cosmos --seed {195,196,197}` (the closed-loop parity's
   settings: env seed 0 reseeded every step, 10 no-ops, 220 / 280 / 300 / 520, 256x256, chunk 16 open loop, raw
   actions); the run script evaluates all four suites for the three seeds.
-- **Blocker**: our token has no access to the gated base repo (403); request it on the Hub. Then: convert the base
-  (the DiT from its EMA weights, as `load_ema_to_reg`, + the Wan2.1 VAE) to `~/openram/runs/cosmos_base/policy`
-  (the recipe's default `init`; converter not written: the checkpoint's keys are unknown until access), a smoke run
-  from the release (`init=.../cosmos_convert/policy`) for memory (30 per pass without activation checkpointing) and
-  throughput, then the cost of 40k x 1,920 on our GPUs decides between the full batch and a smaller one.
+- **Base checkpoint**: `model-480p-16fps.pt` holds only `net.*` (715 keys, no `net_ema.*`: `load_ema_to_reg` has
+  nothing to swap), with the release's keys and shapes (all 567 DiT tensors differ from it). `convert_policy` (the
+  release converter's policy half) -> `~/openram/runs/cosmos_base/policy` (<host>, 2026-12-12): every DiT tensor
+  bit-identical to the file.
+- **Smoke** (<host>, 2026-12-13, `~/openram/runs/cosmos_smoke`, 2 GPUs, global 60, 20 steps from the base; measured
+  with the `mm_only` policy, which keeps more than `predict2_2b_720`: re-measure before P): 30 per pass OOMs on an
+  A100-80GB, 15 per pass (the recipe's default `micro_batch`) peaks at 59 GB; loss 2.6 -> 1.9;
+  **2.6 samples / s / GPU**, data loading negligible. 40k x 1,920 = 76.8 M samples: ~42 days on 8 A100s.
+- **Deferred** (user, 2026-12-13: per-bit E and T first, the reproduction later). To resume: settle the init, choose
+  the batch (the full 1,920, or e.g. 240 over 40k steps: ~5 days on 8 A100s), then `run/cosmos_policy_libero.sh`.

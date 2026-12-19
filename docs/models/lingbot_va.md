@@ -211,3 +211,10 @@ reference only says "the official instructions"), for both sides.
   20 passes): LIBERO-Long **94.0** (470 / 500). The release with the same eval (`runs/lingbot_released_eval`, tasks
   0-4 and 5-9 on two GPUs): **96.0** (480 / 500; 97.6 / 94.4 per half); reported 98.5; issue #121's from-scratch
   run 77.8.
+- **The 2-point gap, located** (`runs/lingbot_task04`, 2026-12-13/15): the 500-episode runs pair per (task, trial)
+  (same init states); McNemar p = 0.18 overall, and 8 of the 10 tasks match (382 vs 381). The gap sits in tasks 0 and 4;
+  with seeds 1 / 2 added (50 episodes per task per seed, `--preset lingbot --seed`): task 0 ours 143 / 150 vs release
+  148 / 150 (noise), task 4 ("white mug on the left plate...") ours 130 / 150 vs 145 / 150 on every seed: a real
+  deficit of our step-5000 weights. `step_004800` on task 4 (seeds 42 / 1 / 2): 45 + 46 + 47 = 138 / 150, 8 episodes
+  better than step 5000: about half the deficit is late-training fluctuation between the last two saves; only these
+  two checkpoints were kept (`save_max` 2), so an earlier-checkpoint sweep would need a re-train.

@@ -410,7 +410,7 @@ def parser() -> argparse.ArgumentParser:
                     "a fresh env every 5 episodes (its launch: one process per task and 5 init states); lerobot: "
                     "LeRobot v0.4.0's (seed 1000 + trial, its reset, 280 / 280 / 300 / 520); simvla: openpi's with "
                     "800 / 800 / 800 / 900; lingbot: LingBot-VA's client (128x128 renders, every step's frames to the "
-                    "policy, 5 no-ops, timestep < 800, a fresh env per episode, seeded with 42); cosmos: Cosmos Policy's (env "
+                    "policy, 5 no-ops, timestep < 800, a fresh env per episode, seeded with 42 unless --seed); cosmos: Cosmos Policy's (env "
                     "seed 0 reseeded every step, 10 no-ops, openpi's max steps; --seed = its sampler noise seed)")  # fmt: skip
     ap.add_argument("--episodes-per-env", type=int, help="a fresh (re-seeded) env every N episodes of a task")
     ap.add_argument("--num-workers", type=int, default=20)
@@ -449,10 +449,11 @@ def main() -> None:
             ap.error("--preset simvla sets --seed / --num-steps-wait / --max-steps")
         args.seed, args.num_steps_wait = libero.OPENPI_SEED, libero.OPENPI_STEPS_WAIT
         args.max_steps = libero.SIMVLA_MAX_STEPS
-    elif args.preset == "lingbot":
-        if any(x is not None for x in explicit):
-            ap.error("--preset lingbot sets --seed / --num-steps-wait / --max-steps")
-        args.seed, args.num_steps_wait, args.max_steps = LINGBOT_SEED, LINGBOT_STEPS_WAIT, LINGBOT_MAX_STEPS
+    elif args.preset == "lingbot":  # (--seed: another seed than its client's 42, for a repeated eval)
+        if args.num_steps_wait is not None or args.max_steps is not None:
+            ap.error("--preset lingbot sets --num-steps-wait / --max-steps")
+        args.seed = LINGBOT_SEED if args.seed is None else args.seed
+        args.num_steps_wait, args.max_steps = LINGBOT_STEPS_WAIT, LINGBOT_MAX_STEPS
         args.episodes_per_env = 1
     elif args.preset == "cosmos":
         if args.model != "cosmos_policy" or args.num_steps_wait is not None or args.max_steps is not None:
