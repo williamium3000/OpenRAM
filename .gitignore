@@ -1,0 +1,23 @@
+# Claude Code config/state lives here; never commit it.
+/claude/
+/.claude/worktrees/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.pyright/
+*.egg-info/
+/build/
+/dist/
+/outputs/
+/runs/
+/checkpoints/
+/data/
+.DS_Store
+# Local-only: server notes and the GPU queue of our servers (host names stay out of the repository).
+/CLAUDE.local.md
+/scripts/gpu_queue.sh
+/scripts/gpu_jobs.txt
+/scripts/pi05_queue.sh
+/scripts/reconvla_queue.sh
