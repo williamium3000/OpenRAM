@@ -70,26 +70,71 @@ Status columns: E = eval per-bit, T = training per-bit, P = performance reproduc
 ### Tier 1 – core (Qwen VLM × the four heads)
 | StarVLA framework | Our preset | Released checkpoint (LIBERO 4-in-1 unless noted) | Reported | E | T | P |
 |---|---|---|---|---|---|---|
-| QwenOFT | Qwen3-VL-4B · query-pos reader · oft | `StarVLA/Qwen3-VL-OFT-LIBERO-4in1` (50k) | 96.6 (card .980) | ✓ (98.05 both sides) | ✓ (1 GPU 4 steps; data; 4-GPU gate) | |
-| QwenOFT | Qwen2.5-VL-3B · query-pos · oft | `StarVLA/Qwen2.5-VL-OFT-LIBERO-4in1` (30k) | 96.1 | | | |
-| QwenGR00T | Qwen2.5-VL-3B · last layer · gr00t | `StarVLA/Qwen2.5-VL-GR00T-LIBERO-4in1` (30k) | 95.4 | | | |
-| QwenGR00T | Qwen3-VL-4B · last layer · gr00t | – (README row only) | 96.5 | – | | |
-| QwenPI | Qwen3-VL-4B · layerwise · layerwise_fm (legacy interleave) | `StarVLA/Qwen3-VL-PI-LIBERO-4in1` (100k) | 95.7 (card .975) | | | |
-| QwenPI | Qwen2.5-VL-3B · layerwise · layerwise_fm | – | 95.4 | – | | |
-| QwenFast | Qwen2.5-VL-3B-Action · logits · fast | `StarVLA/Qwen2.5-VL-FAST-LIBERO-4in1` (30k) | 95.2 (#457: 90.5 by a user) | | | |
-| QwenFast | Qwen3-VL-4B-Action · logits · fast | – | 95.4 | – | | |
+| QwenOFT | Qwen3-VL-4B · query-pos reader · oft | `StarVLA/Qwen3-VL-OFT-LIBERO-4in1` (50k) | 96.6 (card .980) | ✓ (98.05 both sides) | ✓ (1 GPU 4 steps; data; 4-GPU gate) | ✓ (97.75 at 50k; above) |
+| QwenOFT | Qwen2.5-VL-3B · query-pos · oft | `StarVLA/Qwen2.5-VL-OFT-LIBERO-4in1` (30k) | 96.1 | ✓ (757 calls, 40/40 eps) | ✓ | – |
+| QwenGR00T | Qwen2.5-VL-3B · last layer · gr00t | `StarVLA/Qwen2.5-VL-GR00T-LIBERO-4in1` (30k) | 95.4 | ✓ (732 calls, 40/40 eps) | ✓ | – |
+| QwenGR00T | Qwen3-VL-4B · last layer · gr00t | – (README row only) | 96.5 | – | ✓ (synthetic run config) | |
+| QwenPI | Qwen3-VL-4B · layerwise · layerwise_fm (legacy interleave) | `StarVLA/Qwen3-VL-PI-LIBERO-4in1` (100k) | 95.7 (card .975) | ✓ (754 calls, 40/40 eps) | ✓ | – |
+| QwenPI | Qwen2.5-VL-3B · layerwise · layerwise_fm | – | 95.4 | – | ✓ (synthetic; `STARVLA_REF f18fbc2`) | |
+| QwenFast | Qwen2.5-VL-3B-Action · logits · fast | `StarVLA/Qwen2.5-VL-FAST-LIBERO-4in1` (30k) | 95.2 (#457: 90.5 by a user) | ✓ (909 calls, 40/40 eps) | ✓ | – |
+| QwenFast | Qwen3-VL-4B-Action · logits · fast | – | 95.4 | – | ✓ (synthetic; base built by the reference script) | |
 | QwenGR00T (CALVIN D→D) | Qwen2.5-VL-3B-Action · gr00t | `Simplicissimus-S/StarVLA-QwenGR00T_Qwen2.5-VL-3B-Instruct-Action_calvin_D_D` | avg len 3.786 | | | |
 | QwenOFT (RoboTwin 2.0) | Qwen3-VL-4B · oft | `StarVLA/Qwen3-VL-OFT-RoboTwin2-All` (140k) | 88.18 / 88.32 | needs RoboTwin env | | |
+
+Tier-1 variants verified 2026-12-18 (`runs/starvla_{q25oft,q25gr00t,q25fast,q3pi}_{cl,train}`, <host>; `STARVLA_REF
+2318d9d`, the commit of these checkpoints): closed loop with `scripts/parity/starvla_closed_loop.py` (1 trial per task,
+the four suites, every call's images / prompt / normalized chunk bit-equal, every episode the same outcome; successes
+40, 39, 33, 40 of 40, both sides); training with `scripts/parity/starvla_train.sh` (4 steps on the L4-cut base, loss /
+grad norm / every gradient and float32 master bit-equal). QwenGR00T's earlier `result.log` FAIL was stale (a first
+attempt's leftover; its rerun had re-recorded both sides and the final compare never wrote): the recorded calls match.
 
 ### Tier 2 – WM4A (video-DiT features) and VM4A (no VLM)
 | StarVLA framework | Our preset | Released checkpoint | Reported | E | T | P |
 |---|---|---|---|---|---|---|
-| CosmoPredict2GR00T | Cosmos-Predict2-2B · block hook · gr00t | `StarVLA/WM4A-CosmoPredict-GR00T-LIBERO-4in1` (50k) | 94.7 (3 suites; libero_10 incomplete) | | | |
+| CosmoPredict2GR00T | Cosmos-Predict2-2B · block hook · gr00t | `StarVLA/WM4A-CosmoPredict-GR00T-LIBERO-4in1` (50k) | 94.7 (3 suites; libero_10 incomplete) | ✓ (91.6 both sides, 4 suites x 50) | ✓ | |
 | WanOFT | Wan2.2-TI2V-5B · block hook · oft | `StarVLA/WM4A-Wan2d2-OFT-LIBERO-4in1` (60k) | 91.6 | ✓ (93.25 both sides) | ✓ (1 GPU 4 steps, DiT cut to 4 blocks) | |
-| CosmoPredict2OFT / PI | Cosmos · oft / layerwise_fm | – (tech report 95.8 / 95.5 @30k) | 95.8 / 95.5 | – | | |
-| WanGR00T / WanPI | Wan · gr00t / layerwise_fm | – (`StarVLA/Wan2.2-5B-PI-SIMPLE` is from starVLA-WBC) | – | – | | |
+| CosmoPredict2OFT / PI | Cosmos · oft / layerwise_fm | – (tech report 95.8 / 95.5 @30k) | 95.8 / 95.5 | – | ✓ / ✓ (synthetic; x2 runs) | |
+| WanGR00T / WanPI | Wan · gr00t / layerwise_fm | – (`StarVLA/Wan2.2-5B-PI-SIMPLE` is from starVLA-WBC) | – | – | ✓ / ✓ (synthetic) | |
 | ACT (VM4A) | none · ACT (LeRobot ≤0.3 API, chunk 50) | – | original ACT paper | – | | |
 | DiffusionPolicy (VM4A) | none · DP UNet (real-stanford, trimmed) | – | original DP paper | – | | |
+
+CosmoPredict2GR00T (ported 2026-12-19; `CosmosWMConfig`): diffusers `CosmosTransformer3DModel` (28 blocks, dim 2048;
+our `backbone/cosmos_predict2` DiT grew a `diffusers: bool` arithmetic flag and `forward_diffusers` — our cosmos_policy
+path is the official arithmetic, not diffusers') + `AutoencoderKLWan` (the Wan2.1 VAE encoder in
+`backbone/cosmos_predict2/tokenizer.py`, now with the posterior `sample`) + a transformers `T5EncoderModel`
+(`backbone/cosmos_predict2/text_encoder.py`), all bf16; features = the last DiT block's output at timestep 0 with
+`condition_mask` 1 on the real latent frames and a zero `padding_mask`, frames PIL-lanczos-resized to 320 x 576
+(diffusers' `VideoProcessor` on the client's 224 cv2 views), VAE latents posterior-sampled and normalized `(z - mean) /
+std`; tokens `[B, T*H*W/4, 2048]` cross-attended by the GR00T flow head (as QwenGR00T's: chunk 16, R=8, dropout 0.2,
+Euler 4, state None). The checkpoint's training commit (wandb: 94b25d0) is not public, but it is the `[fixed] fixed
+WM4A n_images` state: that fix (64c232e, authored 13 minutes before the training started) names this run id in its
+scripts, and 64c232e..36f7c19 has no semantic diff in the model files — the parity reference is 36f7c19. One arithmetic
+trap: diffusers' `Attention` defaults `eps=1e-5` and the Cosmos blocks pass no eps, so the q/k RMSNorms are 1e-5 while
+the time-embedding RMSNorm (`CosmosEmbedding`) is 1e-6; with 1e-6 everywhere, every block diverged (max |d| growing
+from 1.6e-2 to ~4.5) while v stayed identical — the probe that found it bisected q/k vs v. E open loop
+(`scripts/parity/starvla_cosmos.py`, one A100): PARITY_PASS, 39/39 intermediates (T5 ids / mask / output, VAE input /
+posterior, DiT latents / patch / temb / adaLN-LoRA / all 28 blocks + strides, head, normalized + canonical actions)
+bit-identical on 4 observations. T (`scripts/parity/starvla_cosmos_train.{py,sh}`, cut 4-block DiT, real T5 / VAE /
+data / recipe, 4 steps): TRAIN_PARITY_PASS — loss, grad norm, all 328 gradients and 331 float32 masters bit-equal (the
+reference's unused `state_encoder` excluded, as the VLM sweeps'). Closed loop (`runs/cosmos_gr00t_cl`, 4 suites x 50
+trials): CLOSED_LOOP_PASS — all 42,821 serve calls (images, prompt, float32 chunk) bit-identical and all 2,000 episodes
+the same outcome on both sides; successes 480 / 495 / 467 / 390 of 500 (spatial / object / goal / 10), 91.6 overall —
+the release reports 94.7 over the first three suites (ours there: 96.1), noting libero_10 incomplete.
+
+No-checkpoint combinations, T-only sweep (2026-12-19, `runs/starvla_t_sweep` + `runs/starvla_wm_sweep` on `<host>`):
+every backbone x head class the reference ships but never released weights for — Qwen3-GR00T, Qwen2.5-PI, Qwen3-FAST,
+WanGR00T, WanPI, CosmoPredict2OFT, CosmoPredict2PI — TRAIN_PARITY_PASS (4 steps, loss / grad norm / every gradient and
+float32 master bit-equal; `scripts/parity/starvla_train.sh` for the VLM ones, `scripts/parity/starvla_wm_train.{py,sh}`
+— the Cosmos T harness generalized over `STARVLA_RUN` / `STARVLA_BASE` / `STARVLA_REF` — for the WM ones). Each run's
+config is a released run's `config.yaml` + `dataset_statistics.json` with `framework.name` (and for the WM ones
+`world_model.base_wm`, for PI the Q3-PI `action_model` section) swapped in. Found and fixed on the way:
+QwenPI hardcodes `repeated_diffusion_steps = 2` in its forward ("NO repeat for big action FM"), overriding the config
+(`config_from_run` now does too); Qwen3's HF `hidden_states[-1]` is **before** the final norm (Qwen2.5's is after),
+so our QwenFast loss now norms it before the lm_head; Qwen3-FAST needs a `Qwen3-VL-4B-Instruct-Action` base, built with
+the reference's own `add_special_tokens_to_qwen.py` (2048 avg-initialized `<robot_action_i>` rows, 151936 -> 153984);
+the Cosmos DiT's SDPA backward accumulates with atomics (a flaky single-gradient diff per run, location random —
+the full-28-block GR00T run just got lucky), so the WM harness runs the cosmos combinations under SDPA's math backend
+on both sides, as `cosmos_policy_train.py`; both cosmos combinations then passed twice with fresh reference draws.
 
 ### Tier 3 – long tail
 | StarVLA framework | Note | Released checkpoint |

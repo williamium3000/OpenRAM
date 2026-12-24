@@ -62,6 +62,21 @@ def test_causal(model):
     torch.testing.assert_close(a[:, :4], b[:, :4])
 
 
+def test_left_padded_batch_matches_per_row(model):
+    """A left-padded batch with per-row `position_ids` and the padding mask: each row's real tokens equal their
+    unpadded forward, and the all-padding query rows come out finite (unmasked) instead of NaN."""
+    torch.manual_seed(1)
+    full, short = torch.randn(1, 6, 32), torch.randn(1, 3, 32)
+    embeds = torch.cat([full, torch.cat([torch.zeros(1, 3, 32), short], dim=1)])
+    mask = torch.tensor([[1] * 6, [0, 0, 0, 1, 1, 1]])
+    with torch.no_grad():
+        batched = model.text_model(embeds, mask, None, 0, (mask.cumsum(dim=-1) - 1).clamp(min=0))
+        alone = [model.text_model(full), model.text_model(short)]
+    torch.testing.assert_close(batched[0], alone[0][0])
+    torch.testing.assert_close(batched[1, 3:], alone[1][0])
+    assert not batched.isnan().any()
+
+
 @pytest.mark.skipif(not HAS_TRANSFORMERS, reason="needs transformers")
 @pytest.mark.parametrize("model_type", ["smolvlm", "idefics3"])
 def test_matches_transformers(model, model_type):

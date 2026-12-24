@@ -84,23 +84,30 @@ class Qwen3VLProcessor:
         flatten_patches = patches.reshape(grid_t * grid_h * grid_w, channel * tp * p * p)
         return flatten_patches, [grid_t, grid_h, grid_w]
 
-    def prompt(self, num_image_tokens: list[int], text: str) -> str:
+    def prompt(self, num_image_tokens: list[int], text: str, answer: str | None = None) -> str:
+        """The chat with `add_generation_prompt`; with `answer` an assistant turn first (StarVLA's `solutions`: the
+        generation prompt still follows it)."""
         images = "".join(f"<|vision_start|>{'<|image_pad|>' * n}<|vision_end|>" for n in num_image_tokens)
-        return f"<|im_start|>user\n{images}{text}<|im_end|>\n<|im_start|>assistant\n"
+        reply = "" if answer is None else f"<|im_start|>assistant\n{answer}<|im_end|>\n"
+        return f"<|im_start|>user\n{images}{text}<|im_end|>\n{reply}<|im_start|>assistant\n"
 
-    def __call__(self, images: list[list[torch.Tensor]], texts: list[str]) -> dict[str, torch.Tensor]:
-        """Per sample a list of uint8 [H, W, 3] images and a text -> input_ids / attention_mask [B, L] (int64, left
-        padded with <|endoftext|>, mask 0 there), pixel_values [patches, 1536] float32, image_grid_thw [images, 3]."""
+    def __call__(
+        self, images: list[list[torch.Tensor]], texts: list[str], answers: list[str] | None = None
+    ) -> dict[str, torch.Tensor]:
+        """Per sample a list of uint8 [H, W, 3] images and a text (and an answer) -> input_ids / attention_mask [B, L]
+        (int64, left padded with <|endoftext|>, mask 0 there), pixel_values [patches, 1536] float32, image_grid_thw
+        [images, 3]."""
         merge = self.config.vision.spatial_merge_size**2
         pixels, grids, ids = [], [], []
-        for sample_images, text in zip(images, texts, strict=True):
+        for i, (sample_images, text) in enumerate(zip(images, texts, strict=True)):
             counts = []
             for image in sample_images:
                 patches, grid = self.pixel_values(image)
                 pixels.append(patches)
                 grids.append(grid)
                 counts.append(math.prod(grid) // merge)
-            ids.append(self.tokenizer.encode(self.prompt(counts, text), add_special_tokens=False).ids)
+            answer = None if answers is None else answers[i]
+            ids.append(self.tokenizer.encode(self.prompt(counts, text, answer), add_special_tokens=False).ids)
         n, pad = max(len(x) for x in ids), self.config.token_ids.endoftext
         return {
             "input_ids": torch.tensor([[pad] * (n - len(x)) + x for x in ids]),

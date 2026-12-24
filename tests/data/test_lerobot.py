@@ -33,7 +33,13 @@ def _write_video(path, frames: torch.Tensor) -> None:
     subprocess.run(cmd, input=frames.numpy().tobytes(), check=True)
 
 
-def _write_dataset(root, with_video: bool) -> None:
+def _frames() -> torch.Tensor:
+    """Frame g is a flat gray image of value 20 g."""
+    n = sum(LENGTHS)
+    return (20 * torch.arange(n, dtype=torch.uint8))[:, None, None, None].expand(n, 16, 16, 3).contiguous()
+
+
+def _write_dataset(root, with_video: bool, with_image: bool = False) -> None:
     n = sum(LENGTHS)
     starts = [0, LENGTHS[0]]
     features = {
@@ -47,6 +53,8 @@ def _write_dataset(root, with_video: bool) -> None:
     }
     if with_video:
         features["observation.images.cam"] = {"dtype": "video", "shape": [16, 16, 3]}
+    if with_image:
+        features["observation.images.cam"] = {"dtype": "image", "shape": [16, 16, 3]}
     info = {
         "codebase_version": "v3.0",
         "fps": FPS,
@@ -92,14 +100,19 @@ def _write_dataset(root, with_video: bool) -> None:
         "index": list(range(n)),
         "task_index": [e for e, ln in enumerate(LENGTHS) for _ in range(ln)],
     }
+    if with_image:
+        from torchvision.io import encode_png
+
+        data["observation.images.cam"] = [
+            {"bytes": bytes(encode_png(f.permute(2, 0, 1)).numpy()), "path": f"frame_{g:06d}.png"}
+            for g, f in enumerate(_frames())
+        ]
     pq.write_table(pa.table(data), root / "data" / "chunk-000" / "file-000.parquet")
 
     if with_video:
-        # Frame g is a flat gray image of value 20 g.
-        frames = (20 * torch.arange(n, dtype=torch.uint8))[:, None, None, None].expand(n, 16, 16, 3).contiguous()
         path = root / "videos" / "observation.images.cam" / "chunk-000" / "file-000.mp4"
         path.parent.mkdir(parents=True)
-        _write_video(path, frames)
+        _write_video(path, _frames())
 
 
 @pytest.fixture
@@ -159,3 +172,42 @@ def test_video_frames_by_integer_index(tmp_path):
     assert frames.shape == (3, 16, 16, 3) and frames.dtype == torch.uint8
     assert frames.float().mean(dim=(1, 2, 3)).round().tolist() == [100.0, 120.0, 140.0]
     assert item["observation.images.cam.is_pad"].tolist() == [False, False, True]
+
+
+@pytest.fixture
+def image_root(tmp_path):
+    _write_dataset(tmp_path, with_video=False, with_image=True)
+    return tmp_path
+
+
+def test_image_frames_by_index_with_padding(image_root):
+    ds = LeRobotDataset(image_root, {"observation.images.cam": (-1, 0), "action": (0,)})
+    item = ds[5]  # episode 1, frame 0: history padded with the episode's first frame
+    assert item["observation.images.cam"].shape == (2, 16, 16, 3)
+    assert item["observation.images.cam"].dtype == torch.uint8
+    assert torch.equal(item["observation.images.cam"], _frames()[[5, 5]])
+    assert item["observation.images.cam.is_pad"].tolist() == [True, False]
+    assert torch.equal(
+        LeRobotDataset(image_root, {"observation.images.cam": (0,)})[3]["observation.images.cam"], _frames()[[3]]
+    )
+
+
+def test_stale_image_cache_is_rebuilt(image_root):
+    # the data changed after the cache was built (e.g. the dataset was re-fetched): the cache must not serve old frames
+    LeRobotDataset(image_root, {"observation.images.cam": (0,)})  # builds the cache
+    cache = image_root / "cache" / "observation.images.cam.arrow"
+    schema = pa.schema([("bytes", pa.binary())])
+    with pa.OSFile(str(cache), "wb") as f, pa.ipc.new_file(f, schema) as writer:
+        writer.write_batch(pa.record_batch([pa.array([b"x"])], schema=schema))  # wrong length
+    again = LeRobotDataset(image_root, {"observation.images.cam": (0,)})
+    assert torch.equal(again[3]["observation.images.cam"], _frames()[[3]])
+
+
+def test_image_cache_is_reused(image_root):
+    ds = LeRobotDataset(image_root, {"observation.images.cam": (0,)})
+    cache = image_root / "cache" / "observation.images.cam.arrow"
+    assert cache.exists()
+    stamp = cache.stat().st_mtime_ns
+    again = LeRobotDataset(image_root, {"observation.images.cam": (0,)})
+    assert cache.stat().st_mtime_ns == stamp  # built once, memory-mapped afterwards
+    assert torch.equal(again[0]["observation.images.cam"], ds[0]["observation.images.cam"])

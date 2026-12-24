@@ -45,6 +45,10 @@ class CosmosPredict2DiTConfig:
     rope_buffers_dtype: str = "bfloat16"
     # The reference's selective activation checkpointing (LIBERO: mode "predict2_2b_720") per block and final layer.
     gradient_checkpointing: bool = True
+    # diffusers 0.37.1's arithmetic (Apache-2.0, models/transformers/transformer_cosmos.py: `CosmosTransformer3DModel`,
+    # as StarVLA's WM4A runs it under bf16 autocast): plain-torch RMSNorm, float32 RoPE tables applied unfused
+    # (`forward_diffusers`; the TE-kernel re-expressions above are the official checkpoint's path).
+    diffusers: bool = False
 
 
 # Its `predict2_2B_720_context_fn` keeps, of a block's 16 matmuls, the outputs of self-attention v / out,
@@ -219,6 +223,41 @@ def rope_angles(c: CosmosPredict2DiTConfig, t: int, h: int, w: int, fps: torch.T
     return emb.reshape(t * h * w, 1, 1, head_dim).float()
 
 
+def rope_cos_sin(c: CosmosPredict2DiTConfig, t: int, h: int, w: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """diffusers' `CosmosRotaryPosEmbed` without fps modulation (StarVLA passes no fps): cos / sin [t*h*w, head_dim]
+    float32, the head dim split (time, height, width), the three halves repeated twice."""
+    head_dim = c.model_channels // c.num_heads
+    dim_h = head_dim // 6 * 2
+    dim_t = head_dim - 2 * dim_h
+    n = max(c.max_frames // c.patch_temporal, c.max_img_h // c.patch_spatial, c.max_img_w // c.patch_spatial)
+    seq = torch.arange(n, dtype=torch.float32, device=device)
+    h_theta = 10000.0 * c.rope_h_extrapolation_ratio ** (dim_h / (dim_h - 2))
+    w_theta = 10000.0 * c.rope_w_extrapolation_ratio ** (dim_h / (dim_h - 2))
+    t_theta = 10000.0 * c.rope_t_extrapolation_ratio ** (dim_t / (dim_t - 2))
+    spatial = torch.arange(0, dim_h, 2, dtype=torch.float32, device=device)[: dim_h // 2] / dim_h
+    temporal = torch.arange(0, dim_t, 2, dtype=torch.float32, device=device)[: dim_t // 2] / dim_t
+    emb_t = torch.outer(seq[:t], 1.0 / t_theta**temporal)[:, None, None, :].expand(t, h, w, -1)
+    emb_h = torch.outer(seq[:h], 1.0 / h_theta**spatial)[None, :, None, :].expand(t, h, w, -1)
+    emb_w = torch.outer(seq[:w], 1.0 / w_theta**spatial)[None, None, :, :].expand(t, h, w, -1)
+    freqs = torch.cat([emb_t, emb_h, emb_w] * 2, dim=-1).flatten(0, 2).float()
+    return torch.cos(freqs), torch.sin(freqs)
+
+
+def rope_apply_diffusers(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """diffusers' `apply_rotary_emb(use_real=True, use_real_unbind_dim=-2)` on x [B, H, S, D] (halves, not pairs):
+    float32 products, rounded to x's dtype."""
+    x1, x2 = x.reshape(*x.shape[:-1], 2, -1).unbind(-2)
+    rotated = torch.cat([-x2, x1], dim=-1)
+    return (x.float() * cos + rotated.float() * sin).to(x.dtype)
+
+
+def rms_norm_diffusers(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """diffusers' `RMSNorm` (elementwise affine): float32 statistics, the normalized values cast to the (bf16)
+    weight's dtype before the product."""
+    y = x * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
+    return y.to(weight.dtype) * weight
+
+
 def timestep_embedding(t: torch.Tensor, dim: int) -> torch.Tensor:
     """`Timesteps`: [B, T] -> [B, T, dim] (cos, sin), computed in float32, returned in t's dtype."""
     half = dim // 2
@@ -255,6 +294,18 @@ class Attention(nn.Module):
             q, k = rope_apply(q, rope), rope_apply(k, rope)
         out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         return self.output_proj(out.transpose(1, 2).flatten(2))
+
+    def forward_diffusers(self, x, context=None, rope=None):
+        """`CosmosAttnProcessor2_0` on x [B, S, D] (its GQA repeats are no-ops: as many k / v heads as q's)."""
+        ctx = x if context is None else context
+        q, k, v = (p(i).unflatten(2, (self.num_heads, -1)).transpose(1, 2) for p, i in
+                   ((self.q_proj, x), (self.k_proj, ctx), (self.v_proj, ctx)))  # fmt: skip
+        # diffusers' `Attention` default eps (the blocks pass none), unlike the time embedding norm's 1e-6
+        q, k = rms_norm_diffusers(q, self.q_norm.weight, eps=1e-5), rms_norm_diffusers(k, self.k_norm.weight, eps=1e-5)
+        if rope is not None:
+            q, k = rope_apply_diffusers(q, *rope), rope_apply_diffusers(k, *rope)
+        out = F.scaled_dot_product_attention(q, k, v)
+        return self.output_proj(out.transpose(1, 2).flatten(2, 3).type_as(q))
 
 
 def _adaln(dim: int, lora_dim: int, chunks: int) -> nn.Sequential:
@@ -308,6 +359,21 @@ class Block(nn.Module):
         shift, scale, gate = mod(self.adaln_modulation_mlp)
         y = self.mlp(norm(self.layer_norm_mlp, scale, shift))
         return x + gate * y
+
+    def forward_diffusers(self, x, emb, lora, context, rope):
+        """diffusers' `CosmosTransformerBlock` under the reference's bf16 autocast: x [B, S, D], emb [B, D] (the
+        normalized sinusoid), lora [B, 3D] (the shared AdaLN-LoRA term); shift / scale / gate per sub-layer."""
+
+        def mod(adaln, ln):  # -> the modulated norm [B, S, D] (float32 under autocast) and the gate [B, 1, D]
+            shift, scale, gate = ((m[:, None]) for m in (adaln(emb) + lora).chunk(3, dim=-1))
+            return ln(x) * (1 + scale) + shift, gate
+
+        y, gate = mod(self.adaln_modulation_self_attn, self.layer_norm_self_attn)
+        x = x + gate * self.self_attn.forward_diffusers(y, None, rope)
+        y, gate = mod(self.adaln_modulation_cross_attn, self.layer_norm_cross_attn)
+        x = x + gate * self.cross_attn.forward_diffusers(y, context)
+        y, gate = mod(self.adaln_modulation_mlp, self.layer_norm_mlp)
+        return x + gate * self.mlp(y)
 
 
 class PatchEmbed(nn.Module):
@@ -382,3 +448,27 @@ class CosmosPredict2DiT(nn.Module):
         x = run(self.final_layer, x, emb, lora)
         x = x.view(b, t // pt, h // p, w // p, p, p, pt, -1).permute(0, 7, 1, 6, 2, 4, 3, 5)
         return x.reshape(b, -1, t, h, w)
+
+    def forward_diffusers(self, x, timesteps, crossattn_emb, condition_mask, padding_mask, layers=False):
+        """diffusers' `CosmosTransformer3DModel` through the last block, as StarVLA's feature hooks read it (`norm_out`
+        and `proj_out` compute nothing the features see): x [B, C, T, H, W], timesteps [B] (zeros), the padding mask
+        [1, 1, H, W] -> [B, T*H/p*W/p, model_channels], every block's with `layers` (CosmoPredict2PI). Run it under
+        the reference's bf16 autocast."""
+        c = self.config
+        x = torch.cat([x, condition_mask], dim=1)
+        pad = F.interpolate(padding_mask, size=x.shape[-2:], mode="nearest")  # torchvision NEAREST on tensors
+        x = torch.cat([x, pad[:, :, None].repeat(x.shape[0], 1, x.shape[2], 1, 1)], dim=1)
+        b, ch, t, h, w = x.shape
+        p, pt = c.patch_spatial, c.patch_temporal
+        rope = rope_cos_sin(c, t // pt, h // p, w // p, x.device)
+        x = x.view(b, ch, t // pt, pt, h // p, p, w // p, p).permute(0, 2, 4, 6, 1, 3, 5, 7)
+        x = self.x_embedder.proj[1](x.reshape(b, t // pt, h // p, w // p, -1)).flatten(1, 3)
+        sinusoid = timestep_embedding(timesteps.float(), c.model_channels).type_as(x)  # [B, D], cast before the MLP
+        lora = self.t_embedder(sinusoid)  # (Identity, then the MLP)
+        emb = rms_norm_diffusers(sinusoid, self.t_embedding_norm.weight)
+        outputs = []
+        for block in self.blocks:
+            assert isinstance(block, Block)
+            x = block.forward_diffusers(x, emb, lora, crossattn_emb, rope)
+            outputs.append(x)
+        return tuple(outputs) if layers else x

@@ -220,18 +220,27 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-# Copied from transformers 4.57.6 models/llama/modeling_llama.py LlamaAttention (sdpa, no mask, cache-free)
+# Copied from transformers 4.57.6 models/llama/modeling_llama.py LlamaAttention (sdpa). `mask` [B, 1, Q, K] bool
+# (True = attend, `create_causal_mask`: None when nothing is padded, then SDPA's is_causal for Q > 1 as transformers);
+# `cache` a per-layer [k, v] list appended as DynamicCache.update does.
 class TextAttention(nn.Module):
     def __init__(self, c: SmolVLMTextConfig):
         super().__init__()
         self.head_dim = c.head_dim
         self.scaling = self.head_dim**-0.5
+        self.groups = c.num_heads // c.num_kv_heads
         self.q_proj = nn.Linear(c.hidden_size, c.num_heads * c.head_dim, bias=False)
         self.k_proj = nn.Linear(c.hidden_size, c.num_kv_heads * c.head_dim, bias=False)
         self.v_proj = nn.Linear(c.hidden_size, c.num_kv_heads * c.head_dim, bias=False)
         self.o_proj = nn.Linear(c.num_heads * c.head_dim, c.hidden_size, bias=False)
 
-    def forward(self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor]):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        mask: torch.Tensor | None = None,
+        cache: list[torch.Tensor] | None = None,
+    ):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
         q = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
@@ -239,8 +248,19 @@ class TextAttention(nn.Module):
         v = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
         cos, sin = (t.unsqueeze(1) for t in position_embeddings)
         q, k = (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
+        if cache is not None and cache:
+            k, v = torch.cat([cache[0], k], dim=-2), torch.cat([cache[1], v], dim=-2)
         k, v = k.contiguous(), v.contiguous()  # what DynamicCache.update returns (torch.cat onto an empty cache)
-        out = F.scaled_dot_product_attention(q, k, v, scale=self.scaling, is_causal=q.shape[2] > 1, enable_gqa=True)
+        if cache is not None:
+            cache[:] = [k, v]
+        causal = mask is None and q.shape[2] > 1
+        if mask is None:  # transformers' `use_gqa_in_sdpa`: enable_gqa without a mask, `repeat_kv` with one
+            out = F.scaled_dot_product_attention(q, k, v, scale=self.scaling, is_causal=causal, enable_gqa=True)
+        else:
+            b, kv, n, d = k.shape
+            k = k[:, :, None].expand(b, kv, self.groups, n, d).reshape(b, kv * self.groups, n, d)
+            v = v[:, :, None].expand(b, kv, self.groups, n, d).reshape(b, kv * self.groups, n, d)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.scaling, is_causal=False)
         return self.o_proj(out.transpose(1, 2).contiguous().reshape(*input_shape, -1).contiguous())
 
 
@@ -265,9 +285,17 @@ class DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
 
-    def forward(self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor]):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        mask: torch.Tensor | None = None,
+        cache: list[torch.Tensor] | None = None,
+    ):
         residual = hidden_states
-        hidden_states = residual + self.self_attn(self.input_layernorm(hidden_states), position_embeddings)
+        hidden_states = residual + self.self_attn(
+            self.input_layernorm(hidden_states), position_embeddings, mask, cache
+        )
         residual = hidden_states
         return residual + self.mlp(self.post_attention_layernorm(hidden_states))
 
@@ -281,13 +309,34 @@ class TextModel(nn.Module):
         self.norm = RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(c)
 
-    def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
-        """[B, L, hidden] -> the last hidden state after the final norm (causal, no padding, positions 0..L-1)."""
-        position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        cache: list[list[torch.Tensor]] | None = None,
+        offset: int = 0,
+        position_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """[B, L, hidden] -> the last hidden state after the final norm (causal). No `attention_mask`: no padding,
+        positions 0..L-1 (SmolVLA). With one ([B, offset + L], 0 = padding): transformers' `create_causal_mask` — a
+        [B, 1, L, offset + L] bool SDPA mask, skipped (None) when nothing is padded; positions follow `offset` (the
+        tokens already in `cache`, one [k, v] list per layer). `position_ids` [B, L] overrides the offset positions
+        (left-padded batched decoding: each row's positions count its real tokens)."""
+        q = inputs_embeds.shape[1]
+        if position_ids is None:
+            position_ids = torch.arange(offset, offset + q, device=inputs_embeds.device).unsqueeze(0)
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
+        mask = None
+        if attention_mask is not None and not bool(attention_mask.all()):
+            kv = torch.arange(attention_mask.shape[1], device=inputs_embeds.device)
+            causal = kv[None, :] <= (offset + torch.arange(q, device=inputs_embeds.device))[:, None]
+            mask = causal[None, None] & attention_mask[:, None, None, :].bool()
+            # transformers' `unmask_unattended`: a row with no attendable key (a left-padding query, whose output is
+            # never read) attends everything instead of feeding SDPA an all-masked row, which would be NaN
+            mask = mask | ~mask.any(dim=-1, keepdim=True)
         hidden_states = inputs_embeds
-        for layer in self.layers:
-            hidden_states = layer(hidden_states, position_embeddings)
+        for i, layer in enumerate(self.layers):
+            hidden_states = layer(hidden_states, position_embeddings, mask, None if cache is None else cache[i])
         return self.norm(hidden_states)
 
 

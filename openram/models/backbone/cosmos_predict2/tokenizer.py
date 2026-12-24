@@ -56,18 +56,29 @@ class Encoder3d(nn.Module):
 
 
 class Wan21VAEEncoder(nn.Module):
-    """Frozen; run it in eval mode under `torch.no_grad()`, with weights in the dtype of the reference (bf16)."""
+    """Frozen; run it in eval mode under `torch.no_grad()`, with weights in the dtype of the reference (bf16).
+    `dim`: the encoder width (96; tests shrink it)."""
 
     z_dim = 16
 
-    def __init__(self):
+    def __init__(self, dim: int = 96):
         super().__init__()
-        self.encoder = Encoder3d(96, self.z_dim * 2)
+        self.encoder = Encoder3d(dim, self.z_dim * 2)
         self.conv1 = CausalConv3d(self.z_dim * 2, self.z_dim * 2, 1)
 
-    def encode(self, video: torch.Tensor, temporal_window: int = 4) -> torch.Tensor:
-        """Normalized latent means: (mu - mean) * (1 / std), the constants rounded to the video's dtype first. The first
-        frame is encoded alone, then chunks of `temporal_window` frames (a multiple of 4; the last may be shorter)."""
+    def encode(
+        self,
+        video: torch.Tensor,
+        temporal_window: int = 4,
+        sample: bool = False,
+        generator: torch.Generator | None = None,
+        normalize: bool = True,
+    ) -> torch.Tensor:
+        """The posterior mean (`normalize`: (mu - mean) * (1 / std), the constants rounded to the video's dtype first),
+        or with `sample` a draw from the posterior as diffusers' `latent_dist.sample()` (mean + exp(clamped logvar / 2)
+        * N(0, 1), the noise drawn in the latents' dtype from `generator`, else from the default generator of the
+        latents' device; StarVLA's WM4A normalizes with a division afterwards, not here). The first frame is encoded
+        alone, then chunks of `temporal_window` frames (a multiple of 4; the last may be shorter)."""
         if video.shape[2] % 4 != 1 or temporal_window % 4:
             raise ValueError(
                 f"Need 1 + 4k frames and a window multiple of 4, got {video.shape[2]}, {temporal_window}."
@@ -76,7 +87,13 @@ class Wan21VAEEncoder(nn.Module):
         w = temporal_window
         chunks = [video[:, :, :1]] + [video[:, :, i : i + w] for i in range(1, video.shape[2], w)]
         out = torch.cat([self.encoder(chunk, feat_cache, [0]) for chunk in chunks], 2)
-        mu = self.conv1(out).chunk(2, dim=1)[0]
+        mu, logvar = self.conv1(out).chunk(2, dim=1)
+        if sample:
+            std = torch.exp(0.5 * torch.clamp(logvar, -30.0, 20.0))
+            device = mu.device if generator is None else generator.device
+            mu = mu + std * torch.randn(mu.shape, generator=generator, device=device, dtype=mu.dtype).to(mu.device)
+        if not normalize:
+            return mu
         mean = torch.tensor(LATENT_MEAN, dtype=video.dtype, device=video.device).view(1, -1, 1, 1, 1)
         inv_std = 1.0 / torch.tensor(LATENT_STD, dtype=video.dtype, device=video.device).view(1, -1, 1, 1, 1)
         return (mu - mean) * inv_std

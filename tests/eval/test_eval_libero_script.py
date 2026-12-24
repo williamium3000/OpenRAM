@@ -29,9 +29,13 @@ def script():
         ("image_wam", False),
         ("pi05", True),
         ("vla0", True),
+        ("starvla", False),
         ("smolvla", True),
         ("simvla", True),
+        ("lingbot_va", True),
         ("cosmos_policy", True),
+        ("vla_jepa", False),
+        ("vla0_smol", True),
     ],
 )
 def test_evaluate_glue_for_every_model(script, monkeypatch, tmp_path, model, raw):
@@ -41,7 +45,7 @@ def test_evaluate_glue_for_every_model(script, monkeypatch, tmp_path, model, raw
     config = model_classes(model)[0]()
     args = argparse.Namespace(model=model, num_trials=1, seed=7, replan_steps=1, num_workers=1, sim_env="x",
                               run_dir=tmp_path, num_steps_wait=10, max_steps=None, episodes_per_env=None,
-                              preset=None)  # fmt: skip
+                              preset=None, batch_policy=False)  # fmt: skip
     script.evaluate(SimpleNamespace(config=config), None, {}, args, [("libero_goal", 0)], None)
     size = captured["image_size"]
     assert len(size) == 2 and all(isinstance(x, int) and x > 0 for x in size)

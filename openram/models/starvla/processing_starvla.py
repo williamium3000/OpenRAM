@@ -31,7 +31,7 @@ from openram.data.stats import NormStats
 from openram.models.backbone.qwen2_5_vl import Qwen2_5VLConfig, Qwen2_5VLProcessor
 from openram.models.backbone.qwen3_vl import Qwen3VLProcessor
 from openram.models.backbone.wan.text_encoder import WanTokenizer
-from openram.models.starvla.configuration_starvla import FASTHeadConfig, StarVLAConfig, WanWMConfig
+from openram.models.starvla.configuration_starvla import CosmosWMConfig, FASTHeadConfig, StarVLAConfig, WanWMConfig
 from openram.processing_utils import PolicyProcessor
 
 TOKENIZER_FILE = "tokenizer.json"
@@ -111,7 +111,7 @@ class StarVLAProcessor(PolicyProcessor):
         if config.head == "fast" and self.fast is None:
             raise ValueError("QwenFast needs the FAST tokenizer (fast_tokenizer_file)")
         b = config.backbone
-        if isinstance(b, WanWMConfig):
+        if isinstance(b, (WanWMConfig, CosmosWMConfig)):  # UMT5's / T5's tokenizer.json, transformers' padding
             self.wan_tokenizer = WanTokenizer(tokenizer_file, b.text_len, clean=False)
             return
         self.vlm = (
@@ -143,7 +143,7 @@ class StarVLAProcessor(PolicyProcessor):
         """The views (uint8 [H, W, 3]) as one video [3, T, height, width] in [-1, 1] (float32), as diffusers 0.37.1's
         `VideoProcessor.preprocess_video` makes it of PIL images."""
         b = self.config.backbone
-        assert isinstance(b, WanWMConfig)
+        assert isinstance(b, (WanWMConfig, CosmosWMConfig))
         frames = [
             Image.fromarray(v.numpy()).resize((b.width, b.height), resample=Image.Resampling.LANCZOS) for v in views
         ]
@@ -174,14 +174,14 @@ class StarVLAProcessor(PolicyProcessor):
             if train
             else None
         )
-        if isinstance(self.config.backbone, WanWMConfig):
+        if isinstance(self.config.backbone, (WanWMConfig, CosmosWMConfig)):
             ids, mask = self.wan_tokenizer(texts)
             out = {"video": torch.stack([self.video(views) for views in images]), "text_ids": ids, "text_mask": mask}
             if half is not None:
                 out["actions"] = torch.from_numpy(half).float()
             return out
         if self.config.head == "fast":
-            assert self.fast is not None and isinstance(self.vlm, Qwen2_5VLProcessor)
+            assert self.fast is not None
             answers = None
             if half is not None:  # the chunk's FAST tokens as <robot_action_i> text (the float16 targets, as theirs)
                 answers = ["".join(f"<robot_action_{t}>" for t in ids) for ids in self.fast.encode(half)]
@@ -199,7 +199,7 @@ class StarVLAProcessor(PolicyProcessor):
         """QwenFast's labels (`build_qwenvl_inputs`): the ids from the first action token on (the answer, its
         <|im_end|> and the generation prompt that follows), padding -100."""
         f, b = self.config.fast, self.config.backbone
-        assert not isinstance(b, WanWMConfig)
+        assert not isinstance(b, (WanWMConfig, CosmosWMConfig))
         labels = input_ids.clone()
         is_action = (labels >= f.action_token_min) & (labels < f.action_token_min + f.vocab_size)
         for row, act in zip(labels, is_action, strict=True):

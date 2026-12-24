@@ -180,6 +180,7 @@ def evaluate(
     lerobot: bool = False,
     lingbot: bool = False,
     reseed: bool = False,
+    batch_policy: bool = False,
 ) -> dict[str, Any]:
     """Run `num_trials` episodes (init states 0..num_trials-1) of each (suite, task_id); `params` (checkpoint,
     inference settings) is recorded with the protocol in the config and the result. `categories` (LIBERO-Plus) labels
@@ -196,16 +197,22 @@ def evaluate(
     parity; call order = the reference's with one worker). `lerobot`: the env side of LeRobot v0.4.0's LIBERO eval
     (`openram.envs.libero.LiberoEnv`; with raw float32 actions). `lingbot`: the env side of LingBot-VA's client
     (`LiberoEnv(lingbot=True)`: renders at `image_size`, every executed step's frames go to the policy). `reseed`: the
-    Cosmos Policy eval's per-step reseeding of the simulator's RNGs (`LiberoEnv._reseed`)."""
+    Cosmos Policy eval's per-step reseeding of the simulator's RNGs (`LiberoEnv._reseed`). `batch_policy`: every
+    observation waiting when the policy is free joins one batched `predict_action` (per-sample states gathered and
+    scattered) instead of one call each — for policies without per-call noise, whose batched decode is the reference's
+    own protocol (VLA-0-Smol evals 50 envs per forward); episodes and seeds are unchanged."""
+    if batch_policy and (noise_per_episode or device_noise):
+        raise ValueError("batch_policy batches observations into one call: per-episode / device noise would differ")
     max_steps = {s: max_steps[s] if max_steps else SUITES[s][1] for s, _ in tasks}
     config = params | {
         "tasks": [list(t) for t in tasks], "num_trials": num_trials, "seed": seed, "replan_steps": replan_steps,
         "image_size": list(image_size), "num_steps_wait": num_steps_wait, "max_steps": max_steps, "num_workers": num_workers,
         "noise": "the policy device's default generator, seeded with seed" if device_noise else
                  f"{'one' if noise_per_episode else 'fresh'} CPU torch.Generator(seed) per "
-                 f"{'episode' if noise_per_episode else 'policy call'}, one observation per call",
+                 f"{'episode' if noise_per_episode else 'policy call'}, "
+                 f"{'ready observations batched per call' if batch_policy else 'one observation per call'}",
         "raw_actions": raw_actions, "episodes_per_env": episodes_per_env, "lerobot": lerobot, "lingbot": lingbot,
-        "reseed": reseed,
+        "reseed": reseed, "batch_policy": batch_policy,
     }  # fmt: skip
     run_dir.mkdir(parents=True, exist_ok=True)
     _write_json(run_dir / "config.yaml", config)
@@ -241,21 +248,36 @@ def evaluate(
             actions.tolist() if raw_actions else actions
         )  # plain floats: the worker's numpy may predate the policy's
 
+    def act_batch(pairs: list[tuple[Worker, Any]]) -> list[Any]:
+        samples = []
+        for w, obs in pairs:
+            sample = {k: torch.from_numpy(v) if isinstance(v, np.ndarray) else v for k, v in obs.items()}
+            samples.append(sample | {"task": w.task, "meta.episode": (*w.job, w.trial)})
+        inputs = {k: v.to(device) for k, v in processor(samples, mode="infer").items()}
+        state = None if pairs[0][0].state is None else [w.state[0] for w, _ in pairs]
+        out = policy.predict_action(inputs, state=state, generator=torch.Generator().manual_seed(seed))
+        for i, (w, _) in enumerate(pairs):
+            w.state = out.state if out.state is None else [out.state[i]]
+        actions = processor.postprocess_actions(out.actions, samples)[:, :replan_steps].cpu().numpy()
+        return [a.tolist() if raw_actions else a for a in actions]
+
     workers = [Worker(python) for _ in range(min(num_workers, len(tasks)))]
     busy = [w for w in workers if next_task(w)]
     try:
         while busy:
-            for w in select.select(busy, [], [])[0]:
+            ready = select.select(busy, [], [])[0]  # every worker whose reply is already queued
+            stepping: list[tuple[Worker, Any]] = []
+            for w in ready:
                 reply = w.recv()
                 if w.method == "make":
                     w.task = reply
                 elif w.method == "reset":
-                    w.send("step", actions=act(w, reply))
+                    stepping.append((w, reply))
                     continue
                 else:
                     obs, success, steps = reply
                     if not success and steps < max_steps[w.job[0]]:
-                        w.send("step", actions=act(w, obs))
+                        stepping.append((w, obs))
                         continue
                     e = {"suite": w.job[0], "task_id": w.job[1], "task": w.task, "trial": w.trial, "success": success,
                          "steps": steps, "seconds": round(time.time() - w.start, 1)}  # fmt: skip
@@ -277,6 +299,12 @@ def evaluate(
                     w.send("reset", trial=w.trial)
                 elif not next_task(w):
                     busy.remove(w)
+            if batch_policy and stepping:
+                for (w, _), actions in zip(stepping, act_batch(stepping), strict=True):
+                    w.send("step", actions=actions)
+            else:
+                for w, obs in stepping:
+                    w.send("step", actions=act(w, obs))
     except BaseException as e:
         _write_json(run_dir / "status.json", {"state": "failed", "episodes": len(episodes), "error": repr(e)})
         for w in workers:

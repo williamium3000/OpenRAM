@@ -7,8 +7,10 @@ Calls `recipe(**{key: value})` from the recipe file, which returns
 from __future__ import annotations
 
 import ast
+import faulthandler
 import importlib.util
 import os
+import signal
 import sys
 
 import torch
@@ -25,6 +27,7 @@ def _value(text: str):
 
 
 def main(argv: list[str]) -> None:
+    faulthandler.register(signal.SIGUSR1, all_threads=True)  # `kill -USR1 <rank pid>`: stacks of a hung run
     spec = importlib.util.spec_from_file_location("recipe", argv[0])
     assert spec is not None and spec.loader is not None, argv[0]
     module = importlib.util.module_from_spec(spec)

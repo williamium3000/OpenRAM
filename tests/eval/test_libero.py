@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 
 import pytest
 import torch
@@ -116,6 +117,49 @@ def test_evaluate_policy_state_and_fresh_envs(tmp_path, monkeypatch):
     assert result["config"]["episodes_per_env"] == 1
     assert [(t["successes"], t["episodes"]) for t in result["tasks"]] == [(3, 3)]
     assert policy.states == [0, 1, 2, 3] * 3  # 4 one-step calls per episode, the state reset at each episode
+
+
+class ListStatePolicy(ScriptedPolicy):
+    """Per-sample list states (as a batched stateful policy threads them) and a slow call, so replies queue up."""
+
+    def init_state(self, batch_size):
+        return [0] * batch_size
+
+    def predict_action(self, inputs, *, state=None, generator):
+        time.sleep(0.05)
+        assert state is not None  # gathered per sample by the batched runner
+        self.states_seen = [*getattr(self, "states_seen", []), list(state)]
+        out = super().predict_action(inputs, state=None, generator=generator)
+        return ActionOutput(actions=out.actions, state=[s + 1 for s in state])
+
+
+def test_evaluate_batch_policy(tmp_path, monkeypatch):
+    """`batch_policy`: every observation ready when the policy is free joins one batched call — the same episodes and
+    results as the serial run, the per-worker states gathered and scattered per sample."""
+    monkeypatch.setattr(libero, "WORKER_MODULE", "tests.eval.fake_libero_worker")
+    monkeypatch.setitem(libero.SUITES, "libero_goal", (10, 25))
+    policy = ListStatePolicy()
+    tasks = [("libero_goal", 0), ("libero_goal", 1), ("libero_10", 2)]
+    result = libero.evaluate(
+        policy, ScriptedProcessor(), tasks=tasks, num_trials=2, seed=42, replan_steps=10, image_size=(8, 8),
+        num_workers=3, python=sys.executable, run_dir=tmp_path, params={}, batch_policy=True,
+    )  # fmt: skip
+    assert result["suites"] == {  # exactly the serial run's
+        "libero_goal": {"successes": 2, "episodes": 4, "success_rate": 0.5},
+        "libero_10": {"successes": 2, "episodes": 2, "success_rate": 1.0},
+    }
+    assert result["config"]["batch_policy"] is True
+    assert max(policy.batch_sizes) > 1  # while the policy runs, the other workers' observations queue up
+    assert sum(policy.batch_sizes) == 2 * 1 + 2 * 3 + 2 * 1  # the serial run's calls, in fewer rounds
+    assert set(policy.seeds) == {42}
+    # task 1 stands still for 3 chunks: its later calls carry the incremented state back (scatter -> gather works)
+    assert {s for batch in policy.states_seen for s in batch} == {0, 1, 2}
+    with pytest.raises(ValueError, match="batch_policy"):
+        libero.evaluate(
+            policy, ScriptedProcessor(), tasks=tasks, num_trials=1, seed=42, replan_steps=10, image_size=(8, 8),
+            num_workers=1, python=sys.executable, run_dir=tmp_path, params={}, batch_policy=True,
+            noise_per_episode=True,
+        )  # fmt: skip
 
 
 class NoisePolicy(ScriptedPolicy):

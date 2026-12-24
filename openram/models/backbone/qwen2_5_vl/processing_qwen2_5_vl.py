@@ -67,7 +67,7 @@ class Qwen2_5VLProcessor:
             f"<|im_start|>user\n{images}{text}<|im_end|>\n{reply}<|im_start|>assistant\n"
         )
 
-    # Copied from openram.models.backbone.qwen3_vl.processing_qwen3_vl.Qwen3VLProcessor.__call__ (+ `answers`)
+    # Copied from openram.models.backbone.qwen3_vl.processing_qwen3_vl.Qwen3VLProcessor.__call__
     def __call__(
         self, images: list[list[torch.Tensor]], texts: list[str], answers: list[str] | None = None
     ) -> dict[str, torch.Tensor]:

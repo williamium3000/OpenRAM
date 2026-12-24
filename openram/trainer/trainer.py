@@ -7,7 +7,7 @@ gradients are averaged in it and applied in fp32 by AdamW. Frozen parameters are
 dtype. Trainable parameters the policy's `to_dtype` keeps in float32 are replicated, computed and reduced in float32
 (π0.5: openpi's float32 set). Options for the JAX recipes (openpi): masters from the unrounded float32 weights,
 float32 gradient reduction, EMA, the policy's own input dtypes. Lightning's bf16-mixed (LeWM): float32 weights with
-forward and backward under `torch.autocast` (`autocast_dtype`).
+the forward under `torch.autocast` (`autocast_dtype`), the backward outside it, as Lightning and Accelerate run it.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import gc
+import inspect
 import itertools
 import json
 import math
@@ -191,8 +192,20 @@ def shard(
     mp = MixedPrecisionPolicy(
         param_dtype=dtype, reduce_dtype=reduce_dtype or dtype, cast_forward_inputs=cast_forward_inputs
     )
-    # `ignored_params` only when needed: torch 2.6 (StarVLA's reference stack, for bit parity) does not have it
-    ignore = lambda s: {"ignored_params": s} if s else {}  # noqa: E731
+    supported = "ignored_params" in inspect.signature(fully_shard).parameters  # torch >= 2.7
+
+    def ignore(s: set[torch.nn.Parameter]) -> dict[str, Any]:
+        if s and supported:
+            return {"ignored_params": s}
+        if s and master_weights:
+            # torch 2.6 (the parity stacks): shard the frozen weights as float32 next to the masters instead
+            # (`dtype` -> float32 -> `dtype` round-trips exactly, so the forward's bytes are unchanged)
+            if kept := s & keep_fp32:
+                raise RuntimeError(f"torch < 2.7 cannot keep {len(kept)} float32 params out of FSDP")
+            for p in s:
+                p.data = p.data.float()
+        return {}
+
     for module in reversed(list(policy.modules())):  # (nested units: children first)
         if type(module).__name__ in policy._fsdp_modules:
             # a unit both trained and frozen (LoRA, `train_modules`) leaves its frozen parameters to the root, like the
@@ -438,7 +451,9 @@ def _train(args: TrainingArguments, policy: PreTrainedPolicy, processor: PolicyP
                 sharded.set_reshard_after_backward(last, recurse=False)  # `_fsdp_modules` units: after each pass
                 with torch.autocast(device.type, dtype=autocast or dtype, enabled=autocast is not None):
                     output = policy(**{k: v.to(device, non_blocking=True) for k, v in inputs.items()})
-                    (output.loss / len(passes)).backward()
+                # backward outside autocast, as Lightning and Accelerate run it (inside, autocast-aware kernels
+                # in the backward, e.g. convolution's, produce different bits)
+                (output.loss / len(passes)).backward()
                 losses += torch.stack([output.loss.detach(), *output.loss_dict.values()]) / len(passes)
             reduce_replicated(replicated)
             if step == start_step:

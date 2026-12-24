@@ -10,6 +10,8 @@ from typing import ClassVar, Literal
 
 from openram.configuration_utils import PolicyConfig
 from openram.data.requirements import DataRequirements
+from openram.models.backbone.cosmos_predict2.dit import CosmosPredict2DiTConfig
+from openram.models.backbone.cosmos_predict2.text_encoder import CosmosTextEncoderConfig
 from openram.models.backbone.qwen2_5_vl import Qwen2_5VLConfig
 from openram.models.backbone.qwen3_vl import Qwen3VLConfig
 from openram.models.backbone.wan.dit import WanDiTConfig
@@ -39,6 +41,26 @@ class WanWMConfig:
     text_len: int = 512
     height: int = 480
     width: int = 832
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class CosmosWMConfig:
+    """WM4A's Cosmos-Predict2-2B world model as StarVLA's `_CosmoPredict2_Interface` (36f7c19, diffusers 0.37.1) reads
+    it: the instruction through T5-11B's encoder (`text_len` tokens, transformers' padding); the cameras stacked as
+    video frames resized to `height` x `width` (PIL lanczos) and encoded by the Wan2.1 VAE, which takes the first
+    1 + 4k frames only (LIBERO's two views: the agentview alone), sampling the posterior; the latents normalized by
+    the released statistics (a division, diffusers' pipeline arithmetic). The DiT runs once at timestep 0 in diffusers'
+    arithmetic under bf16 autocast, the condition mask 1 on every real latent frame and a zero padding mask; the
+    features are the last block's output [B, tokens, 2048] (`extract_layers: [-1]`, the only released setting)."""
+
+    dit: CosmosPredict2DiTConfig = dataclasses.field(
+        default_factory=lambda: CosmosPredict2DiTConfig(diffusers=True, gradient_checkpointing=False)
+    )
+    text: CosmosTextEncoderConfig = dataclasses.field(default_factory=CosmosTextEncoderConfig)
+    vae_dim: int = 96  # the Wan2.1 VAE encoder's width
+    text_len: int = 512
+    height: int = 320
+    width: int = 576
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -125,8 +147,11 @@ class FASTHeadConfig:
 class StarVLAConfig(PolicyConfig):
     model_type: ClassVar[str] = "starvla"
 
-    # WanWMConfig (WanOFT): the head reads the mean-pooled features through a linear map to `chunk` queries
-    backbone: Qwen3VLConfig | Qwen2_5VLConfig | WanWMConfig = dataclasses.field(default_factory=Qwen3VLConfig)
+    # WanWMConfig (WanOFT): the head reads the mean-pooled features through a linear map to `chunk` queries;
+    # CosmosWMConfig (CosmoPredict2GR00T): the gr00t head cross-attends the world model's tokens
+    backbone: Qwen3VLConfig | Qwen2_5VLConfig | WanWMConfig | CosmosWMConfig = dataclasses.field(
+        default_factory=Qwen3VLConfig
+    )
     head: Literal["oft", "gr00t", "pi", "fast"] = "oft"
     oft: OFTHeadConfig = dataclasses.field(default_factory=OFTHeadConfig)
     gr00t: GR00THeadConfig = dataclasses.field(default_factory=GR00THeadConfig)
@@ -158,17 +183,19 @@ class StarVLAConfig(PolicyConfig):
             raise ValueError("action_min / action_max / action_mask must have action_dim entries")
         if "{instruction}" not in self.cot_prompt:
             raise ValueError("cot_prompt must contain {instruction}")
-        if isinstance(self.backbone, WanWMConfig) and self.head != "oft":
-            raise ValueError("the Wan world model is implemented with the oft head only (WanOFT)")
+        if isinstance(self.backbone, (WanWMConfig, CosmosWMConfig)) and self.head == "fast":
+            raise ValueError("the reference has no world-model FAST framework")
 
     @property
     def width(self) -> int:
         """The backbone's feature width (the heads' input)."""
         b = self.backbone
-        return b.dit.hidden_dim if isinstance(b, WanWMConfig) else b.text.hidden_size
+        if isinstance(b, WanWMConfig):
+            return b.dit.hidden_dim
+        return b.dit.model_channels if isinstance(b, CosmosWMConfig) else b.text.hidden_size
 
     def prompt(self, task: str) -> str:
-        if isinstance(self.backbone, WanWMConfig):  # (WanOFT reads the instruction as is)
+        if isinstance(self.backbone, (WanWMConfig, CosmosWMConfig)):  # (the world models read the instruction as is)
             return task
         if self.head == "oft":
             task += f" Please predict the next {self.chunk} robot actions: <action>{self.action_token * self.chunk}<action>."

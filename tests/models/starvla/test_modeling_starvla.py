@@ -10,6 +10,8 @@ import pytest
 import torch
 from tokenizers import Tokenizer
 
+from openram.models.backbone.cosmos_predict2.dit import CosmosPredict2DiTConfig
+from openram.models.backbone.cosmos_predict2.text_encoder import CosmosTextEncoderConfig
 from openram.models.backbone.qwen2_5_vl import (
     Qwen2_5VLConfig,
     Qwen2_5VLTextConfig,
@@ -21,6 +23,7 @@ from openram.models.backbone.wan.dit import WanDiTConfig
 from openram.models.backbone.wan.text_encoder import WanTextEncoderConfig
 from openram.models.starvla import StarVLAConfig, StarVLAPolicy, StarVLAProcessor
 from openram.models.starvla.configuration_starvla import (
+    CosmosWMConfig,
     FASTHeadConfig,
     GR00THeadConfig,
     LayerwiseFMHeadConfig,
@@ -340,6 +343,195 @@ class TestStarVLAWanPolicy(TestStarVLAPolicy):
         other = inputs | {"video": torch.cat([inputs["video"][:, :, :1], -inputs["video"][:, :, 1:]], dim=2)}
         a, b = (policy.predict_action(x, generator=torch.Generator().manual_seed(0)).actions for x in (inputs, other))
         assert torch.equal(a, b)
+
+
+class TestStarVLAWanGR00TPolicy(TestStarVLAWanPolicy):
+    """WanGR00T: the Wan world model's tokens cross-attended by the gr00t flow head (no query projection)."""
+
+    params_allowed_without_grad = ("backbone.dit.head",)
+    overfit_steps = 3000
+    overfit_min_action_err_drop = 0.6  # the VAE posterior is sampled at every step
+
+    def get_config(self):
+        gr00t = GR00THeadConfig(input_embedding_dim=16, attention_head_dim=8, num_heads=2, num_layers=3, hidden_size=24,
+                                dropout=0.0, max_seq_len=8, num_future_tokens=3, num_inference_steps=8,
+                                repeated_diffusion_steps=2)  # fmt: skip
+        return dataclasses.replace(tiny_wan_config(self.tokenizer_file), head="gr00t", gr00t=gr00t)
+
+    def test_head_reads_the_wan_tokens(self):
+        config = self.get_config()
+        policy = StarVLAPolicy(config).eval()
+        assert isinstance(policy.head, GR00THead)
+        assert not hasattr(policy, "query_proj")
+        processor = self.get_processor(config)
+        inputs = processor(self._strip_targets(make_samples(config, 2)), mode="infer")
+        features = policy.context(inputs, torch.Generator().manual_seed(0))
+        assert features.ndim == 3 and features.shape[0] == 2 and features.shape[2] == 24
+
+
+class TestStarVLAWanPIPolicy(TestStarVLAWanPolicy):
+    """WanPI: one layerwise-flow block per Wan DiT block, reading that block's output."""
+
+    params_allowed_without_grad = ("backbone.dit.head",)
+    overfit_steps = 1500
+    overfit_min_action_err_drop = 0.6
+
+    def get_config(self):
+        pi = LayerwiseFMHeadConfig(attention_head_dim=8, decoder_hidden_size=24, dropout=0.0, max_seq_len=8,
+                                   num_future_tokens=3, num_inference_steps=8)  # fmt: skip
+        return dataclasses.replace(tiny_wan_config(self.tokenizer_file), head="pi", pi=pi)
+
+    def test_one_block_per_dit_block(self):
+        config = self.get_config()
+        policy = StarVLAPolicy(config).eval()
+        head = policy.head
+        assert isinstance(head, LayerwiseFMHead)
+        assert isinstance(config.backbone, WanWMConfig)
+        assert len(head.model.transformer_blocks) == config.backbone.dit.num_layers == 2
+        processor = self.get_processor(config)
+        inputs = processor(self._strip_targets(make_samples(config, 2)), mode="infer")
+        context = policy.context(inputs, torch.Generator().manual_seed(0))
+        assert len(context) == 2 and all(h.ndim == 3 and h.shape[0] == 2 and h.shape[2] == 24 for h in context)
+
+
+def tiny_cosmos_config(tokenizer_file) -> StarVLAConfig:
+    vocab = Tokenizer.from_file(str(tokenizer_file)).get_vocab_size()
+    cosmos = CosmosWMConfig(
+        dit=CosmosPredict2DiTConfig(diffusers=True, gradient_checkpointing=False, model_channels=24, num_blocks=2,
+                                    num_heads=2, crossattn_emb_channels=16, adaln_lora_dim=8),
+        text=CosmosTextEncoderConfig(vocab=vocab, dim=16, dim_attn=16, dim_ffn=32, num_heads=2, num_layers=2,
+                                     num_buckets=8),
+        vae_dim=4, text_len=8, height=64, width=64,
+    )  # fmt: skip
+    gr00t = GR00THeadConfig(input_embedding_dim=16, attention_head_dim=8, num_heads=2, num_layers=3, hidden_size=24,
+                            dropout=0.0, max_seq_len=8, num_future_tokens=3, num_inference_steps=8,
+                            repeated_diffusion_steps=2)  # fmt: skip
+    return StarVLAConfig(backbone=cosmos, head="gr00t", gr00t=gr00t, chunk=2, image_size=16)
+
+
+class TestStarVLACosmosPolicy(TestStarVLAPolicy):
+    """CosmoPredict2GR00T: the Cosmos-Predict2 world model (T5 and the Wan2.1 VAE frozen; the VAE posterior is
+    sampled, from the generator), its tokens cross-attended by the gr00t flow head."""
+
+    is_deterministic = False  # the VAE posterior sample and the flow head's noise
+    # the DiT's final layer never runs (the features are the last block's output); the head's state encoder is unused
+    params_allowed_without_grad = ("backbone.dit.final_layer",)
+    overfit_steps = 1500
+    # the features are stochastic at every step (the VAE posterior is sampled, the reference's semantics), so the
+    # action error floors higher than with deterministic features
+    overfit_min_action_err_drop = 0.6
+
+    @pytest.fixture(autouse=True)
+    def _tokenizer(self, tmp_path):
+        self.tokenizer_file = t5_tokenizer(tmp_path)
+
+    def get_config(self):
+        return tiny_cosmos_config(self.tokenizer_file)
+
+    def model_space_actions(self, model_inputs):
+        return model_inputs["actions"]
+
+    def test_processor_train_infer_consistency(self):
+        _, processor, samples = self._build()
+        train, infer = processor(samples, mode="train"), processor(self._strip_targets(samples), mode="infer")
+        for key in ("text_ids", "text_mask"):
+            assert torch.equal(train[key], infer[key]), key
+        assert train["video"].shape == infer["video"].shape == (len(samples), 3, 2, 64, 64)
+
+    def test_features_are_the_last_block_tokens(self):
+        """One latent frame (two views: the agentview alone), 64/8 = 8x8 latents, patch 2: 16 tokens of width 24."""
+        config = self.get_config()
+        torch.manual_seed(0)
+        policy, processor = StarVLAPolicy(config).eval(), self.get_processor(config)
+        inputs = processor(self._strip_targets(make_samples(config, 2)), mode="infer")
+        features = policy.context(inputs, torch.Generator().manual_seed(0))
+        assert features.shape == (2, 1 * 4 * 4, 24)
+
+    def test_the_vae_keeps_the_first_frame_only(self):
+        config = self.get_config()
+        torch.manual_seed(0)
+        policy, processor = StarVLAPolicy(config).eval(), self.get_processor(config)
+        inputs = processor(self._strip_targets(make_samples(config, 2)), mode="infer")
+        other = inputs | {"video": torch.cat([inputs["video"][:, :, :1], -inputs["video"][:, :, 1:]], dim=2)}
+        a, b = (policy.predict_action(x, generator=torch.Generator().manual_seed(0)).actions for x in (inputs, other))
+        assert torch.equal(a, b)
+
+    def test_cosmos_rename_covers_the_reference_names(self):
+        cases = {
+            "backbone.text_encoder.shared.weight": "backbone.text_encoder.token_embedding.weight",
+            "backbone.text_encoder.encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight":
+                "backbone.text_encoder.blocks.0.pos_embedding.embedding.weight",
+            "backbone.text_encoder.encoder.block.3.layer.1.DenseReluDense.wi.weight":
+                "backbone.text_encoder.blocks.3.ffn.fc1.weight",
+            "backbone.transformer.patch_embed.proj.weight": "backbone.dit.x_embedder.proj.1.weight",
+            "backbone.transformer.time_embed.t_embedder.linear_2.weight": "backbone.dit.t_embedder.1.linear_2.weight",
+            "backbone.transformer.time_embed.norm.weight": "backbone.dit.t_embedding_norm.weight",
+            "backbone.transformer.transformer_blocks.5.norm2.linear_1.weight":
+                "backbone.dit.blocks.5.adaln_modulation_cross_attn.1.weight",
+            "backbone.transformer.transformer_blocks.5.attn1.to_q.weight":
+                "backbone.dit.blocks.5.self_attn.q_proj.weight",
+            "backbone.transformer.transformer_blocks.5.attn2.norm_k.weight":
+                "backbone.dit.blocks.5.cross_attn.k_norm.weight",
+            "backbone.transformer.transformer_blocks.5.ff.net.0.proj.weight":
+                "backbone.dit.blocks.5.mlp.layer1.weight",
+            "backbone.transformer.norm_out.linear_2.weight": "backbone.dit.final_layer.adaln_modulation.2.weight",
+            "backbone.transformer.proj_out.weight": "backbone.dit.final_layer.linear.weight",
+            "backbone.vae.quant_conv.weight": "backbone.vae.conv1.weight",
+            "backbone.vae.encoder.conv_in.weight": "backbone.vae.encoder.conv1.weight",
+            "backbone.vae.encoder.down_blocks.4.norm1.gamma": "backbone.vae.encoder.downsamples.4.residual.0.gamma",
+            "backbone.vae.encoder.down_blocks.2.resample.1.weight":
+                "backbone.vae.encoder.downsamples.2.resample.1.weight",
+            "backbone.vae.encoder.mid_block.attentions.0.to_qkv.weight":
+                "backbone.vae.encoder.middle.1.to_qkv.weight",
+            "backbone.vae.encoder.mid_block.resnets.1.conv2.weight":
+                "backbone.vae.encoder.middle.2.residual.6.weight",
+            "backbone.vae.encoder.norm_out.gamma": "backbone.vae.encoder.head.0.gamma",
+            "action_query_proj.weight": "query_proj.weight",
+            "backbone.vae.decoder.conv_in.weight": None,
+            "backbone.vae.post_quant_conv.weight": None,
+            "backbone.text_encoder.encoder.embed_tokens.weight": None,
+            "action_model.model.transformer_blocks.0.attn1.to_q.weight":
+                "head.model.transformer_blocks.0.attn1.to_q.weight",
+        }  # fmt: skip
+        for ref, ours in cases.items():
+            assert rename(ref, "gr00t", "cosmos") == ours, ref
+
+
+class TestStarVLACosmosOFTPolicy(TestStarVLACosmosPolicy):
+    """CosmoPredict2OFT: the Cosmos tokens averaged, projected to `chunk` queries, the OFT MLP head and its l1."""
+
+    def get_config(self):
+        return dataclasses.replace(tiny_cosmos_config(self.tokenizer_file), head="oft")
+
+    def test_features_are_the_last_block_tokens(self):
+        pass  # context is the oft path's queries here
+
+    def test_queries_pool_the_tokens(self):
+        config = self.get_config()
+        policy = StarVLAPolicy(config).eval()
+        processor = self.get_processor(config)
+        inputs = processor(self._strip_targets(make_samples(config, 2)), mode="infer")
+        queries = policy.action_queries(inputs, torch.Generator().manual_seed(0))
+        assert queries.shape == (2, config.chunk, 24)
+
+
+class TestStarVLACosmosPIPolicy(TestStarVLACosmosPolicy):
+    """CosmoPredict2PI: one layerwise-flow block per Cosmos DiT block, reading that block's output."""
+
+    def get_config(self):
+        pi = LayerwiseFMHeadConfig(attention_head_dim=8, decoder_hidden_size=24, dropout=0.0, max_seq_len=8,
+                                   num_future_tokens=3, num_inference_steps=8)  # fmt: skip
+        return dataclasses.replace(tiny_cosmos_config(self.tokenizer_file), head="pi", pi=pi)
+
+    def test_features_are_the_last_block_tokens(self):
+        config = self.get_config()
+        torch.manual_seed(0)
+        policy, processor = StarVLAPolicy(config).eval(), self.get_processor(config)
+        inputs = processor(self._strip_targets(make_samples(config, 2)), mode="infer")
+        context = policy.context(inputs, torch.Generator().manual_seed(0))
+        assert isinstance(config.backbone, CosmosWMConfig)
+        assert len(context) == config.backbone.dit.num_blocks == 2
+        assert all(h.shape == (2, 1 * 4 * 4, 24) for h in context)
 
 
 def test_prompt_and_queries(tmp_path):

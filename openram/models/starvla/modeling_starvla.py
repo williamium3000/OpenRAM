@@ -28,6 +28,11 @@ from torch import nn
 from torch.distributions import Beta
 
 from openram.modeling_utils import PreTrainedPolicy
+from openram.models.backbone.cosmos_predict2.dit import CosmosPredict2DiT
+from openram.models.backbone.cosmos_predict2.text_encoder import CosmosTextEncoder
+from openram.models.backbone.cosmos_predict2.tokenizer import LATENT_MEAN as MEAN21
+from openram.models.backbone.cosmos_predict2.tokenizer import LATENT_STD as STD21
+from openram.models.backbone.cosmos_predict2.tokenizer import Wan21VAEEncoder
 from openram.models.backbone.qwen2_5_vl import Qwen2_5VLConfig, Qwen2_5VLModel
 from openram.models.backbone.qwen2_5_vl.modeling_qwen2_5_vl import get_rope_index
 from openram.models.backbone.qwen3_vl import Qwen3VLModel
@@ -35,6 +40,7 @@ from openram.models.backbone.wan.dit import WanVideoDiT, rope_buffers
 from openram.models.backbone.wan.text_encoder import WanTextEncoder
 from openram.models.backbone.wan.vae import LATENT_MEAN, LATENT_STD, WanVAE
 from openram.models.starvla.configuration_starvla import (
+    CosmosWMConfig,
     FASTHeadConfig,
     GR00THeadConfig,
     LayerwiseFMHeadConfig,
@@ -464,8 +470,10 @@ class WanWorldModel(nn.Module):
         text_ids: torch.Tensor,
         text_mask: torch.Tensor,
         generator: torch.Generator | None = None,
-    ) -> torch.Tensor:
-        """video [B, 3, T, H, W] in [-1, 1], the UMT5 ids / mask [B, L] -> the last block's output [B, tokens, D].
+        layers: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """video [B, 3, T, H, W] in [-1, 1], the UMT5 ids / mask [B, L] -> the last block's output [B, tokens, D]
+        (`layers`: every block's, WanPI's reading).
         The VAE posterior sample's noise: from `generator`, else (the reference) the video device's default generator.
         Training: the encoders under bf16 autocast, as the reference's training step runs its whole forward (its eval
         runs them without; the posterior's `exp` then runs in float32, so do the latents)."""
@@ -483,9 +491,11 @@ class WanWorldModel(nn.Module):
         latents = latents.to(self.dit.patch_embedding.weight.dtype)  # (autocast's cast of the patch embedding input)
         timestep = torch.zeros(len(latents), dtype=torch.long, device=latents.device)
         x, _, t_mod, context, rope, _ = self.dit.prepare(latents, timestep, context)
+        outputs = []
         for block in self.dit.blocks:
             x = block(x, context, t_mod, rope)
-        return x
+            outputs.append(x)
+        return tuple(outputs) if layers else x
 
     def reset_buffers(self) -> None:
         """The non-persistent buffers (RoPE tables, latent statistics) computed in float32 on the CPU, as the
@@ -499,18 +509,67 @@ class WanWorldModel(nn.Module):
             self.dit.rope_cos, self.dit.rope_sin = rope_buffers(c.attn_head_dim, c.rope_max_seq_len)
 
 
+class CosmosWorldModel(nn.Module):
+    """StarVLA's Cosmos-Predict2 interface (`CosmosWMConfig`): T5 and the Wan2.1 VAE frozen, the DiT run once at
+    timestep 0 with every real latent frame marked in the condition mask."""
+
+    def __init__(self, c: CosmosWMConfig):
+        super().__init__()
+        self.text_encoder = CosmosTextEncoder(c.text)
+        self.vae = Wan21VAEEncoder(c.vae_dim)
+        self.dit = CosmosPredict2DiT(c.dit)
+
+    def forward(
+        self,
+        video: torch.Tensor,
+        text_ids: torch.Tensor,
+        text_mask: torch.Tensor,
+        generator: torch.Generator | None = None,
+        layers: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        """video [B, 3, T, H, W] in [-1, 1], the T5 ids / mask [B, L] -> the last block's output [B, tokens, D]
+        (`layers`: every block's, CosmoPredict2PI's reading).
+        The VAE posterior sample's noise: from `generator`, else (the reference) the video device's default generator.
+        Training: the encoders under bf16 autocast, as the reference's training step runs its whole forward (its eval
+        runs them without). The DiT always runs under the interface's own bf16 autocast. Off CUDA (tests) everything
+        runs in float32: the reference exists on CUDA only, and the flow head's float32 autocast is CUDA-only too."""
+        cuda = video.device.type == "cuda"
+        autocast = torch.autocast(video.device.type, torch.bfloat16, enabled=self.training and cuda)
+        with torch.no_grad(), autocast:
+            context = self.text_encoder(text_ids, text_mask)
+            frames = video.shape[2]  # the VAE takes the first 1 + 4k frames (LIBERO's two views: the agentview alone)
+            video = video[:, :, : 1 + 4 * ((frames - 1) // 4)]
+            z = self.vae.encode(
+                video.to(self.vae.conv1.weight.dtype), sample=True, generator=generator, normalize=False
+            )
+            # normalized as StarVLA does: the statistics in the latents' dtype, a division (x the scheduler's
+            # sigma_data, 1.0: exact)
+            mean, std = (torch.tensor(v).view(1, -1, 1, 1, 1).to(z.device, z.dtype) for v in (MEAN21, STD21))
+            latents = (z - mean) / std
+        b, _, t, h, w = latents.shape
+        condition_mask = latents.new_zeros(b, 1, t, h, w)
+        condition_mask[:, :, : (frames - 1) // 4 + 1] = 1.0  # real (conditioning) latent frames: here all of them
+        padding_mask = latents.new_zeros(1, 1, h, w)
+        timestep = torch.zeros(b, dtype=torch.long, device=latents.device)
+        with torch.autocast(latents.device.type, torch.bfloat16, enabled=cuda):
+            return self.dit.forward_diffusers(latents, timestep, context, condition_mask, padding_mask, layers=layers)
+
+
 def build_head(config: StarVLAConfig) -> OFTHead | FlowHead | FASTHead:
     """The config's head, freshly initialized (torch's default init; the flow heads' embeddings N(0, 0.02); QwenFast's
     LM head is tied to the embeddings by the policy)."""
-    width = config.width
+    width, b = config.width, config.backbone
     if config.head == "oft":
         return OFTHead(width, width * config.oft.hidden_mult, config.action_dim, config.oft.num_blocks)
-    assert not isinstance(config.backbone, WanWMConfig)
-    if config.head == "fast":
-        return FASTHead(config.fast, width, config.backbone.text.vocab_size)
     if config.head == "gr00t":
         return GR00THead(config.gr00t, width, config.action_dim, config.chunk)
-    return LayerwiseFMHead(config.pi, width, config.backbone.text.num_layers, config.action_dim, config.chunk)
+    if config.head == "fast":
+        assert not isinstance(b, (WanWMConfig, CosmosWMConfig))
+        return FASTHead(config.fast, width, b.text.vocab_size)
+    # one layerwise block per feature layer: the VLM's decoder layers, or the world model's DiT blocks
+    layers = (b.dit.num_layers if isinstance(b, WanWMConfig)
+              else b.dit.num_blocks if isinstance(b, CosmosWMConfig) else b.text.num_layers)  # fmt: skip
+    return LayerwiseFMHead(config.pi, width, layers, config.action_dim, config.chunk)
 
 
 class StarVLAPolicy(PreTrainedPolicy):
@@ -526,11 +585,13 @@ class StarVLAPolicy(PreTrainedPolicy):
         self.backbone = (
             WanWorldModel(b)
             if isinstance(b, WanWMConfig)
+            else CosmosWorldModel(b)
+            if isinstance(b, CosmosWMConfig)
             else Qwen2_5VLModel(b)
             if isinstance(b, Qwen2_5VLConfig)
             else Qwen3VLModel(b)
         )
-        if isinstance(b, WanWMConfig):  # WanOFT's `action_query_proj`
+        if isinstance(b, (WanWMConfig, CosmosWMConfig)) and config.head == "oft":  # `action_query_proj`
             self.query_proj = Float32Linear(config.width, config.chunk * config.width)
         self.head = build_head(config)
         if isinstance(self.head, LayerwiseFMHead):
@@ -540,31 +601,39 @@ class StarVLAPolicy(PreTrainedPolicy):
             # rounding. So the decoder layers stay in the root unit (all their parameters gathered at once).
             self._fsdp_modules = ("VisionBlock",)
         if isinstance(self.head, FASTHead):
-            assert not isinstance(self.backbone, WanWorldModel)
+            assert not isinstance(self.backbone, (WanWorldModel, CosmosWorldModel))
             self.head.lm_head.weight = self.backbone.language_model.embed_tokens.weight
         self.post_init()
 
     def frozen_modules(self) -> list[str]:
-        return ["backbone.text_encoder", "backbone.vae"] if isinstance(self.backbone, WanWorldModel) else []
+        wm = isinstance(self.backbone, (WanWorldModel, CosmosWorldModel))
+        return ["backbone.text_encoder", "backbone.vae"] if wm else []
 
     def hidden_states(self, inputs: dict[str, Any]) -> tuple[torch.Tensor, ...]:
         """The reference's `hidden_states` (`num_layers + 1` tensors [B, L, hidden], padding positions included)."""
-        assert not isinstance(self.backbone, WanWorldModel)
+        assert not isinstance(self.backbone, (WanWorldModel, CosmosWorldModel))
         return self.backbone(
             inputs["input_ids"], inputs["attention_mask"], inputs["pixel_values"], inputs["image_grid_thw"]
         )
 
-    def context(self, inputs: dict[str, Any]) -> Any:
-        """What the flow head reads: QwenGR00T `hidden_states[-1]`, QwenPI the last `num_layers` (one per block)."""
+    def context(self, inputs: dict[str, Any], generator: torch.Generator | None = None) -> Any:
+        """What the flow head reads: QwenGR00T `hidden_states[-1]`, QwenPI the last `num_layers` (one per block),
+        the world models their tokens — the last DiT block's output (gr00t) or every block's (pi) (`generator`: the
+        VAE sample's)."""
+        if isinstance(self.backbone, (WanWorldModel, CosmosWorldModel)):
+            layers = isinstance(self.head, LayerwiseFMHead)
+            return self.backbone(inputs["video"], inputs["text_ids"], inputs["text_mask"], generator, layers=layers)
         hidden = self.hidden_states(inputs)
+        assert not isinstance(self.config.backbone, (WanWMConfig, CosmosWMConfig))
         return hidden[-1] if isinstance(self.head, GR00THead) else hidden[-self.config.backbone.text.num_layers :]
 
     def action_queries(self, inputs: dict[str, Any], generator: torch.Generator | None = None) -> torch.Tensor:
         """[B, chunk, hidden]: the last hidden state at the last `chunk` positions of `inputs["action_token_id"]` [B];
-        WanOFT: the world model's features (`generator`: its VAE sample's) averaged over the tokens (in their dtype),
-        mapped to `chunk` queries."""
-        if isinstance(self.backbone, WanWorldModel):
+        the world models (WanOFT, CosmoPredict2OFT): their features (`generator`: the VAE sample's) averaged over
+        the tokens (in their dtype), mapped to `chunk` queries."""
+        if isinstance(self.backbone, (WanWorldModel, CosmosWorldModel)):
             features = self.backbone(inputs["video"], inputs["text_ids"], inputs["text_mask"], generator)
+            assert isinstance(features, torch.Tensor)
             b, _, d = features.shape
             return self.query_proj(features.mean(dim=1)).view(b, self.config.chunk, d)
         hidden = self.hidden_states(inputs)[-1]
@@ -583,7 +652,10 @@ class StarVLAPolicy(PreTrainedPolicy):
 
     def forward(self, **inputs: Any) -> PolicyOutput:
         if isinstance(self.head, FASTHead):  # next-token loss on the answer (the processor's `labels`)
-            loss = causal_lm_loss(self.head.lm_head(self.hidden_states(inputs)[-1]), inputs["labels"])
+            h = self.hidden_states(inputs)[-1]
+            if isinstance(self.backbone, Qwen3VLModel):  # its `hidden_states[-1]` is before the final norm (Qwen2.5's
+                h = self.backbone.language_model.norm(h)  # is after), but the reference's logits read the normed state
+            loss = causal_lm_loss(self.head.lm_head(h), inputs["labels"])
             return PolicyOutput(loss=loss, loss_dict={"ce": loss.detach()})
         if isinstance(self.head, OFTHead):
             pred = self.head(self.action_queries(inputs))
@@ -612,6 +684,6 @@ class StarVLAPolicy(PreTrainedPolicy):
         if isinstance(self.head, FASTHead):  # model-space actions = the generated ids (the processor decodes them)
             assert isinstance(self.backbone, Qwen2_5VLModel)
             return ActionOutput(actions=self.head.generate(self.backbone, obs_enc, generator))
-        context = self.context(obs_enc)
+        context = self.context(obs_enc, generator)
         with self.float32_autocast(context if isinstance(context, torch.Tensor) else context[-1]):
             return ActionOutput(actions=self.head.sample(context, generator))

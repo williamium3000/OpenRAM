@@ -9,6 +9,7 @@ frame and are flagged in `<key>.is_pad`. Video frames are decoded by frame index
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -19,8 +20,10 @@ import pyarrow.parquet as pq
 import torch
 
 
-def _read_parquets(directory: Path) -> pa.Table:
-    return pa.concat_tables([pq.read_table(p) for p in sorted(directory.glob("chunk-*/file-*.parquet"))])
+def _read_parquets(directory: Path, columns: list[str] | None = None) -> pa.Table:
+    return pa.concat_tables(
+        [pq.read_table(p, columns=columns) for p in sorted(directory.glob("chunk-*/file-*.parquet"))]
+    )
 
 
 class LeRobotDataset(torch.utils.data.Dataset):
@@ -34,14 +37,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 raise KeyError(f"{key!r} is not a feature of {self.root}: {sorted(features)}")
         self.delta_indices = {k: torch.tensor(list(v)) for k, v in delta_indices.items()}
         self.video_keys = [k for k in delta_indices if features[k]["dtype"] == "video"]
+        self.image_keys = [k for k in delta_indices if features[k]["dtype"] == "image"]
 
         self.episodes = _read_parquets(self.root / "meta" / "episodes").to_pydict()
-        data = _read_parquets(self.root / "data")
-        self.columns = {
-            k: torch.from_numpy(np.stack(data[k].to_numpy(zero_copy_only=False)))
-            for k in delta_indices
-            if k not in self.video_keys
-        }
+        tabular = [k for k in delta_indices if k not in self.video_keys and k not in self.image_keys]
+        # frame_index is always read: `concat_tables` of zero-column tables loses num_rows
+        data = _read_parquets(self.root / "data", columns=list({*tabular, "frame_index"}))
+        self.columns = {k: torch.from_numpy(np.stack(data[k].to_numpy(zero_copy_only=False))) for k in tabular}
+        self._images = {k: self._image_column(k, data.num_rows) for k in self.image_keys}
         self.ep_from = torch.tensor(self.episodes["dataset_from_index"])
         self.ep_to = torch.tensor(self.episodes["dataset_to_index"])
         self._check_episodes(data.num_rows)
@@ -62,6 +65,41 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     def __len__(self) -> int:
         return int(self.ep_to[-1])
+
+    def _image_column(self, key: str, num_rows: int) -> pa.ChunkedArray:
+        """The feature's encoded (PNG) bytes for every frame, in data-file order, memory-mapped. Built once beside the
+        data: an `image` feature's parquet files hold one ~50 MB row group each, so random access would decompress one
+        per sample (the reference's `datasets` library builds the same uncompressed arrow cache)."""
+        import fcntl
+
+        cache = self.root / "cache" / f"{key}.arrow"
+        cache.parent.mkdir(exist_ok=True)
+        with open(cache.parent / f"{key}.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # concurrent ranks: one builds, the others wait and map it
+            column = self._mapped(cache) if cache.exists() else None
+            if column is None or len(column) != num_rows:  # missing, or the frame count changed under it
+                schema = pa.schema([("bytes", pa.binary())])
+                tmp = cache.parent / f"{key}.tmp{os.getpid()}"
+                with pa.OSFile(str(tmp), "wb") as f, pa.ipc.new_file(f, schema) as writer:
+                    for p in sorted((self.root / "data").glob("chunk-*/file-*.parquet")):
+                        chunk = pq.read_table(p, columns=[key])[key].combine_chunks()
+                        writer.write_batch(pa.record_batch([chunk.field("bytes")], schema=schema))
+                os.replace(tmp, cache)
+                column = self._mapped(cache)
+        if len(column) != num_rows:
+            raise ValueError(f"{cache}: {len(column)} frames cached, {num_rows} in the data")
+        return column
+
+    @staticmethod
+    def _mapped(cache: Path) -> pa.ChunkedArray:
+        return pa.ipc.open_file(pa.memory_map(str(cache))).read_all()["bytes"]
+
+    def _decode_images(self, key: str, rows: torch.Tensor) -> torch.Tensor:
+        from torchvision.io import decode_image
+
+        column = self._images[key]
+        frames = [decode_image(torch.frombuffer(bytearray(column[int(r)].as_py()), dtype=torch.uint8)) for r in rows]
+        return torch.stack(frames).permute(0, 2, 3, 1)  # [T, H, W, 3] uint8
 
     def _decode(self, key: str, episode: int, frames: torch.Tensor) -> torch.Tensor:
         from torchcodec.decoders import VideoDecoder  # pyright: ignore[reportPrivateImportUsage]
@@ -92,6 +130,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
             item[f"{key}.is_pad"] = (frames < 0) | (frames >= length)
             frames = frames.clamp(0, length - 1)
             item[key] = (
-                self._decode(key, episode, frames) if key in self.video_keys else self.columns[key][start + frames]
+                self._decode(key, episode, frames)
+                if key in self.video_keys
+                else self._decode_images(key, start + frames)
+                if key in self.image_keys
+                else self.columns[key][start + frames]
             )
         return item

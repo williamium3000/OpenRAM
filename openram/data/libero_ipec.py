@@ -51,7 +51,8 @@ EPSILON = 5e-4  # 2318d9d's pause threshold
 
 
 def delta_indices(req: DataRequirements) -> dict[str, list[int]]:
-    cams = {CAMERAS[c]: list(req.obs_offsets) for c in req.camera_roles or CAMERAS}
+    offsets = list(req.obs_offsets) + list(req.future_offsets)
+    cams = {CAMERAS[c]: offsets for c in req.camera_roles or CAMERAS}
     return cams | {"observation.state": list(req.obs_offsets), "action": list(req.action_offsets())}
 
 
@@ -70,7 +71,13 @@ def to_canonical(item: dict[str, Any], req: DataRequirements) -> dict[str, Any]:
         "meta.episode_index": item["episode_index"],
         "meta.frame_index": item["frame_index"],
     }
-    return sample | {f"observation.images.{c}": item[CAMERAS[c]] for c in req.camera_roles or CAMERAS}
+    t = len(req.obs_offsets)
+    for c in req.camera_roles or CAMERAS:
+        sample[f"observation.images.{c}"] = item[CAMERAS[c]][:t]
+        if req.future_offsets:
+            sample[f"future.images.{c}"] = item[CAMERAS[c]][t:]
+            sample["future.is_pad"] = item[f"{CAMERAS[c]}.is_pad"][t:]
+    return sample
 
 
 # Copied from StarVLA starVLA/dataloader/gr00t_lerobot/datasets.py (f18fbc2) safe_hash

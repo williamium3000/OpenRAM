@@ -441,6 +441,28 @@ def test_lora_resume_gives_identical_steps(tmp_path):
     assert [[m[k] for k in keys] for m in _metrics(b)] == [[m[k] for k in keys] for m in _metrics(a)]
 
 
+def test_frozen_params_without_ignored_params_support(tmp_path, monkeypatch):
+    """torch 2.6 (the parity stacks) has no `fully_shard(ignored_params=...)`: frozen weights are sharded as float32
+    next to the masters instead — an exact round-trip from the compute dtype."""
+    from openram.trainer import trainer as trainer_module
+
+    real = trainer_module.fully_shard
+
+    def fully_shard_2_6(module, *, mesh, mp_policy):  # torch 2.6's signature: no ignored_params
+        return real(module, mesh=mesh, mp_policy=mp_policy)
+
+    monkeypatch.setattr(trainer_module, "fully_shard", fully_shard_2_6)
+    args, policy, processor, data = toy_recipe.recipe(str(tmp_path / "run"), max_steps=2, param_dtype="bfloat16")
+    frozen = {k: v.clone() for k, v in policy.frozen_bias.state_dict().items()}
+    train(args, policy, processor, data)
+    for k, v in _full_state(policy.frozen_bias).items():
+        assert v.dtype == torch.float32 and torch.equal(v, frozen[k].bfloat16().float())
+    from safetensors.torch import load_file
+
+    exported = load_file(str(tmp_path / "run" / "policy" / "step_000002" / "model.safetensors"))
+    assert exported["frozen_bias.weight"].dtype == torch.bfloat16  # the export writes the compute dtype back
+
+
 def test_lora_in_fsdp_units_keeps_the_frozen_weights_in_the_compute_dtype(tmp_path):
     """A unit with frozen bf16 weights and float32 adapter masters (FSDP2 wants one dtype per unit)."""
     args, policy, processor, data = toy_recipe.recipe(

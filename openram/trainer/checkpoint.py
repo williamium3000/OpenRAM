@@ -37,6 +37,22 @@ COMPLETE = ".complete"
 _OPTIONS = StateDictOptions(ignore_frozen_params=True)
 
 
+class _gloo:
+    """DCP's save / load coordination over a fresh gloo group: its plan gather was the only NCCL collective first
+    issued hours into a run, and twice took down a healthy run at its first checkpoint (vla0smol_p, 2026-12-20: one
+    hang, one `NCCL Error 6` in `gather_object`). The tensors still move through the mesh's NCCL; only the small
+    pickled plans go over CPU. Created and destroyed per call (a collective point on every rank)."""
+
+    def __enter__(self) -> dist.ProcessGroup:
+        group = dist.new_group(backend="gloo")
+        assert isinstance(group, dist.ProcessGroup)
+        self.group = group
+        return group
+
+    def __exit__(self, *exc: object) -> None:
+        dist.destroy_process_group(self.group)
+
+
 def _state(policy: PreTrainedPolicy, optimizer: torch.optim.Optimizer, ema: dict | None = None) -> dict[str, Any]:
     state = {
         "model": get_model_state_dict(policy, options=_OPTIONS),
@@ -58,7 +74,8 @@ def save_checkpoint(
     path.mkdir(parents=True, exist_ok=True)
     if torch.cuda.is_available():  # DCP's planning gathers make NCCL allocate point-to-point buffers outside the
         torch.cuda.empty_cache()  # caching allocator: with its blocks cached up to the GPU's size, that failed
-    save(_state(policy, optimizer, ema), checkpoint_id=path / "dcp")
+    with _gloo() as group:
+        save(_state(policy, optimizer, ema), checkpoint_id=path / "dcp", process_group=group)
     rng = {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state()}
     if torch.cuda.is_available():
         rng["cuda"] = torch.cuda.get_rng_state()
@@ -87,7 +104,8 @@ def load_checkpoint(
     saved = FileSystemReader(path / "dcp").read_metadata().state_dict_metadata
     optim = state["optim"]["state"]
     absent = {n: optim.pop(n) for n, s in list(optim.items()) if any(f"optim.state.{n}.{k}" not in saved for k in s)}
-    load(state, checkpoint_id=path / "dcp")
+    with _gloo() as group:
+        load(state, checkpoint_id=path / "dcp", process_group=group)
     # Frozen parameters are absent; `load` already raised if a trainable one was missing.
     set_model_state_dict(policy, state["model"], options=StateDictOptions(ignore_frozen_params=True, strict=False))
     set_optimizer_state_dict(policy, optimizer, {**state["optim"], "state": optim | absent}, options=_OPTIONS)
@@ -109,11 +127,12 @@ def export_policy(
     dtype: torch.dtype | None,
     float32: frozenset[str] = frozenset(),
 ) -> None:
-    """Write `policy` (trainable weights, sharded or replicated, cast to the compute `dtype` if given; those named in
-    `float32`, the ones the policy computes in float32, stay float32) and `processor` for `from_pretrained`. A tied weight (one parameter under several names) is written once, under the name safetensors'
+    """Write `policy` (every parameter, sharded or replicated, cast to the compute `dtype` if given — the float32
+    masters and the frozen weights torch 2.6's fallback shards as float32 alike; those named in `float32`, the ones
+    the policy computes in float32, stay float32) and `processor` for `from_pretrained`. A tied weight (one parameter under several names) is written once, under the name safetensors'
     `save_model` keeps (the first in sorted order), as `save_pretrained` writes it. LoRA adapters are written merged
     into their layers' weights, in float32 (see `merged_weight`)."""
-    trainable = {n for n, p in policy.named_parameters(remove_duplicate=False) if p.requires_grad}
+    params = {n for n, _ in policy.named_parameters(remove_duplicate=False)}
     names: dict[int, list[str]] = {}
     for name, value in policy.state_dict(keep_vars=True).items():
         names.setdefault(id(value), []).append(name)
@@ -128,7 +147,7 @@ def export_policy(
         value = full(value)
         if name.endswith(".weight") and (m := loras.get(name.removesuffix(".weight"))) is not None:
             value = merged_weight(value, full(m.lora_A.weight), full(m.lora_B.weight), m.scaling)  # (float32)
-        elif name in trainable and dtype is not None and name not in float32:
+        elif name in params and dtype is not None and name not in float32:
             value = value.to(dtype)
         if dist.get_rank() == 0:
             weights[name] = value.detach().to("cpu", copy=True).contiguous()

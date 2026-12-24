@@ -30,13 +30,21 @@ from openram.models.backbone.qwen3_vl import Qwen3VLConfig, load_qwen3_vl
 from openram.models.backbone.qwen3_vl import modeling_qwen3_vl as m3
 from openram.models.backbone.wan.vae import LATENT_MEAN, LATENT_STD
 from openram.models.starvla.configuration_starvla import (
+    CosmosWMConfig,
     FASTHeadConfig,
     GR00THeadConfig,
     LayerwiseFMHeadConfig,
     StarVLAConfig,
     WanWMConfig,
 )
-from openram.models.starvla.modeling_starvla import FASTHead, Float32Linear, StarVLAPolicy, WanWorldModel, build_head
+from openram.models.starvla.modeling_starvla import (
+    CosmosWorldModel,
+    FASTHead,
+    Float32Linear,
+    StarVLAPolicy,
+    WanWorldModel,
+    build_head,
+)
 from openram.models.starvla.processing_starvla import StarVLAProcessor
 
 HEAD_NAMES = [
@@ -84,19 +92,66 @@ WAN_NAMES = [
 ]  # fmt: skip
 
 
+# CosmoPredict2GR00T's world model, applied in order to `backbone.*` minus the prefix (transformers' T5,
+# diffusers' CosmosTransformer3DModel and AutoencoderKLWan with Wan2.1's flat `down_blocks`; the VAE's decoder and
+# `post_quant_conv` are dropped: our encoder has no decoder)
+COSMOS_NAMES = [
+    (r"^text_encoder\.shared\.", "text_encoder.token_embedding."),
+    (r"^text_encoder\.encoder\.final_layer_norm\.", "text_encoder.norm."),
+    (r"^text_encoder\.encoder\.block\.(\d+)\.layer\.0\.SelfAttention\.relative_attention_bias\.",
+     r"text_encoder.blocks.\1.pos_embedding.embedding."),
+    (r"^text_encoder\.encoder\.block\.(\d+)\.layer\.0\.SelfAttention\.", r"text_encoder.blocks.\1.attn."),
+    (r"^text_encoder\.encoder\.block\.(\d+)\.layer\.0\.layer_norm\.", r"text_encoder.blocks.\1.norm1."),
+    (r"^text_encoder\.encoder\.block\.(\d+)\.layer\.1\.layer_norm\.", r"text_encoder.blocks.\1.norm2."),
+    (r"^text_encoder\.encoder\.block\.(\d+)\.layer\.1\.DenseReluDense\.", r"text_encoder.blocks.\1.ffn."),
+    (r"\.ffn\.wi\.", ".ffn.fc1."), (r"\.ffn\.wo\.", ".ffn.fc2."),
+    (r"^transformer\.", "dit."),
+    (r"^dit\.patch_embed\.proj\.", "dit.x_embedder.proj.1."),
+    (r"^dit\.time_embed\.t_embedder\.", "dit.t_embedder.1."),
+    (r"^dit\.time_embed\.norm\.", "dit.t_embedding_norm."),
+    (r"^dit\.transformer_blocks\.", "dit.blocks."),
+    (r"^(dit\.blocks\.\d+)\.norm1\.linear_(\d)\.", r"\1.adaln_modulation_self_attn.\2."),
+    (r"^(dit\.blocks\.\d+)\.norm2\.linear_(\d)\.", r"\1.adaln_modulation_cross_attn.\2."),
+    (r"^(dit\.blocks\.\d+)\.norm3\.linear_(\d)\.", r"\1.adaln_modulation_mlp.\2."),
+    (r"\.attn1\.", ".self_attn."), (r"\.attn2\.", ".cross_attn."),
+    (r"_attn\.to_([qkv])\.", r"_attn.\1_proj."), (r"_attn\.to_out\.0\.", "_attn.output_proj."),
+    (r"_attn\.norm_([qk])\.", r"_attn.\1_norm."),
+    (r"\.ff\.net\.0\.proj\.", ".mlp.layer1."), (r"\.ff\.net\.2\.", ".mlp.layer2."),
+    (r"^dit\.norm_out\.linear_(\d)\.", r"dit.final_layer.adaln_modulation.\1."),
+    (r"^dit\.proj_out\.", "dit.final_layer.linear."),
+    (r"^vae\.quant_conv\.", "vae.conv1."),
+    (r"^vae\.encoder\.conv_in\.", "vae.encoder.conv1."),
+    (r"^vae\.encoder\.norm_out\.", "vae.encoder.head.0."), (r"^vae\.encoder\.conv_out\.", "vae.encoder.head.2."),
+    (r"^vae\.encoder\.down_blocks\.", "vae.encoder.downsamples."),
+    (r"^vae\.encoder\.mid_block\.resnets\.0\.", "vae.encoder.middle.0."),
+    (r"^vae\.encoder\.mid_block\.attentions\.0\.", "vae.encoder.middle.1."),
+    (r"^vae\.encoder\.mid_block\.resnets\.1\.", "vae.encoder.middle.2."),
+    (r"^(vae\.encoder\.(?:downsamples\.\d+|middle\.[02]))\.norm1\.", r"\1.residual.0."),
+    (r"^(vae\.encoder\.(?:downsamples\.\d+|middle\.[02]))\.conv1\.", r"\1.residual.2."),
+    (r"^(vae\.encoder\.(?:downsamples\.\d+|middle\.[02]))\.norm2\.", r"\1.residual.3."),
+    (r"^(vae\.encoder\.(?:downsamples\.\d+|middle\.[02]))\.conv2\.", r"\1.residual.6."),
+    (r"^(vae\.encoder\.downsamples\.\d+)\.conv_shortcut\.", r"\1.shortcut."),
+]  # fmt: skip
+
+
 HEADS: dict[str, Literal["oft", "gr00t", "pi", "fast"]] = {
-    "QwenOFT": "oft", "QwenGR00T": "gr00t", "QwenPI": "pi", "QwenFast": "fast", "WanOFT": "oft"
+    "QwenOFT": "oft", "QwenGR00T": "gr00t", "QwenPI": "pi", "QwenFast": "fast",
+    "WanOFT": "oft", "WanGR00T": "gr00t", "WanPI": "pi",
+    "CosmoPredict2OFT": "oft", "CosmoPredict2GR00T": "gr00t", "CosmoPredict2PI": "pi",
 }  # fmt: skip
+WM_NAMES = tuple(n for n in HEADS if n.startswith(("Wan", "CosmoPredict2")))
 
 
-def rename(key: str, head: str = "oft") -> str | None:
+def rename(key: str, head: str = "oft", wm: Literal["wan", "cosmos"] = "wan") -> str | None:
     """The reference's tensor name -> ours (None: not loaded). `head`: the config's (QwenPI's DiT output layers are
-    unused)."""
+    unused); `wm`: the world model's name table for `backbone.*` keys."""
     if key in ("qwen_vl_interface.model.lm_head.weight", "backbone.text_encoder.encoder.embed_tokens.weight"):
         return None  # (tied to the embeddings)
-    if key.startswith("backbone."):  # WanOFT's world model
+    if wm == "cosmos" and re.match(r"backbone\.vae\.(decoder|post_quant_conv)\.", key):
+        return None  # our Wan2.1 VAE is encoder-only
+    if key.startswith("backbone."):  # a world model (WanOFT / CosmoPredict2GR00T)
         k = key.removeprefix("backbone.")
-        for pattern, repl in WAN_NAMES:
+        for pattern, repl in WAN_NAMES if wm == "wan" else COSMOS_NAMES:
             k = re.sub(pattern, repl, k)
         return "backbone." + k
     if key.startswith("action_query_proj."):
@@ -148,6 +203,41 @@ def wan_config(base: Path) -> WanWMConfig:
     return c
 
 
+def cosmos_config(base: Path) -> CosmosWMConfig:
+    """`CosmosWMConfig()`, checked against the Cosmos-Predict2-2B-Video2World folder's component configs."""
+    from openram.models.backbone.cosmos_predict2.tokenizer import LATENT_MEAN as MEAN21
+    from openram.models.backbone.cosmos_predict2.tokenizer import LATENT_STD as STD21
+
+    c = CosmosWMConfig()
+    d, t = c.dit, c.text
+    want = {
+        "transformer": {"in_channels": d.in_channels + 1, "out_channels": d.out_channels,
+                        "num_attention_heads": d.num_heads, "attention_head_dim": d.model_channels // d.num_heads,
+                        "num_layers": d.num_blocks, "mlp_ratio": d.mlp_ratio,
+                        "text_embed_dim": d.crossattn_emb_channels, "adaln_lora_dim": d.adaln_lora_dim,
+                        "max_size": [d.max_frames, d.max_img_h, d.max_img_w],
+                        "patch_size": [d.patch_temporal, d.patch_spatial, d.patch_spatial],
+                        "rope_scale": [d.rope_t_extrapolation_ratio, d.rope_h_extrapolation_ratio,
+                                       d.rope_w_extrapolation_ratio],
+                        "concat_padding_mask": True, "extra_pos_embed_type": None},
+        "text_encoder": {"vocab_size": t.vocab, "d_model": t.dim, "d_kv": t.dim_attn // t.num_heads,
+                         "d_ff": t.dim_ffn, "num_heads": t.num_heads, "num_layers": t.num_layers,
+                         "relative_attention_num_buckets": t.num_buckets, "relative_attention_max_distance": 128,
+                         "feed_forward_proj": "relu", "is_gated_act": False, "layer_norm_epsilon": 1e-6},
+        "vae": {"base_dim": 96, "z_dim": 16, "dim_mult": [1, 2, 4, 4], "num_res_blocks": 2,
+                "temperal_downsample": [False, True, True], "attn_scales": [], "latents_mean": MEAN21,
+                "latents_std": STD21},
+        "scheduler": {"sigma_data": 1.0},
+    }  # fmt: skip
+    for sub, fields in want.items():
+        name = "scheduler_config.json" if sub == "scheduler" else "config.json"
+        got = json.loads((base / sub / name).read_text())
+        bad = {k: got.get(k) for k, v in fields.items() if got.get(k) != v}
+        if bad:
+            raise ValueError(f"{base}/{sub}/{name}: {bad} differ from CosmosWMConfig")
+    return c
+
+
 def backbone_config(base_vlm: str | Path) -> Qwen3VLConfig | Qwen2_5VLConfig:
     """The backbone of the base VLM folder (its config.json `model_type`), checked against the folder's config.json."""
     hf = json.loads((Path(base_vlm) / "config.json").read_text())
@@ -159,8 +249,11 @@ def backbone_config(base_vlm: str | Path) -> Qwen3VLConfig | Qwen2_5VLConfig:
         m25.check_hf_config(base_vlm, c.text, c.vision, c.token_ids.image_pad, c.token_ids.vision_start)
         return c
     if model_type == "qwen3_vl":
-        m3.check_hf_config(base_vlm, Qwen3VLConfig())
-        return Qwen3VLConfig()
+        c = Qwen3VLConfig()
+        vocab = hf.get("text_config", hf)["vocab_size"]
+        c = dataclasses.replace(c, text=dataclasses.replace(c.text, vocab_size=vocab))
+        m3.check_hf_config(base_vlm, c)
+        return c
     raise ValueError(f"{base_vlm}: unsupported model_type {model_type!r}")
 
 
@@ -175,21 +268,22 @@ def config_from_run(run_dir: Path, base_vlm: str | Path) -> StarVLAConfig:
     (stats,) = json.loads((run_dir / "dataset_statistics.json").read_text()).values()
     a = stats["action"]
     gr00t = GR00THeadConfig()
-    if fw["name"] == "QwenGR00T":
+    if HEADS[fw["name"]] == "gr00t":
         dit = am["diffusion_model_cfg"]
         if (am["action_model_type"], dit["norm_type"], dit.get("positional_embeddings"), dit["final_dropout"],
                 am["add_pos_embed"]) != ("DiT-B", "ada_norm", None, True, True):  # fmt: skip
-            raise ValueError(f"{run_dir}/config.yaml: only QwenGR00T's released DiT-B configuration")
+            raise ValueError(f"{run_dir}/config.yaml: only the released DiT-B gr00t-head configuration")
+        # the repeat count: the world-model frameworks read it from action_model (default 4), QwenGR00T from trainer
+        repeats = (am if fw["name"] in WM_NAMES else cfg["trainer"]).get("repeated_diffusion_steps", 4)
         gr00t = GR00THeadConfig(
             hidden_size=am["hidden_size"], num_layers=dit["num_layers"], dropout=dit["dropout"],
             interleave_self_attention=dit["interleave_self_attention"], max_seq_len=am["max_seq_len"],
             num_future_tokens=am["num_target_vision_tokens"], noise_beta_alpha=am["noise_beta_alpha"],
             noise_beta_beta=am["noise_beta_beta"], noise_s=am["noise_s"], num_timestep_buckets=am["num_timestep_buckets"],
-            num_inference_steps=am["num_inference_timesteps"],
-            repeated_diffusion_steps=cfg["trainer"].get("repeated_diffusion_steps", 4),
+            num_inference_steps=am["num_inference_timesteps"], repeated_diffusion_steps=repeats,
         )  # fmt: skip
     pi = LayerwiseFMHeadConfig()
-    if fw["name"] == "QwenPI":
+    if HEADS[fw["name"]] == "pi":
         dit = am["diffusion_model_cfg"]
         if (dit["norm_type"], dit.get("positional_embeddings"), dit["final_dropout"], am["add_pos_embed"]) != (
             "ada_norm",
@@ -202,15 +296,21 @@ def config_from_run(run_dir: Path, base_vlm: str | Path) -> StarVLAConfig:
             dropout=dit["dropout"], max_seq_len=am["max_seq_len"], num_future_tokens=am["num_target_vision_tokens"],
             noise_beta_alpha=am["noise_beta_alpha"], noise_beta_beta=am["noise_beta_beta"], noise_s=am["noise_s"],
             num_timestep_buckets=am["num_timestep_buckets"], num_inference_steps=am["num_inference_timesteps"],
+            # QwenPI hardcodes 2 in its forward ("NO repeat for big action FM"), ignoring the config; the
+            # world-model PI frameworks read action_model's (default 2)
+            repeated_diffusion_steps=am.get("repeated_diffusion_steps", 2) if fw["name"] in WM_NAMES else 2,
         )  # fmt: skip
     fast = FASTHeadConfig()
     if fw["name"] == "QwenFast":  # the base VLM's generation config and added action tokens
         g = json.loads((Path(base_vlm) / "generation_config.json").read_text())
         first = json.loads((Path(base_vlm) / "added_tokens.json").read_text())["<robot_action_0>"]
-        fast = FASTHeadConfig(action_token_min=first, do_sample=g.get("do_sample", False), repetition_penalty=g["repetition_penalty"],
+        fast = FASTHeadConfig(action_token_min=first, do_sample=g.get("do_sample", False),
+                              repetition_penalty=g.get("repetition_penalty", 1.0),
                               temperature=g["temperature"], top_k=g["top_k"], top_p=g["top_p"],
                               eos_token_ids=tuple(g["eos_token_id"]), pad_token_id=g["pad_token_id"])  # fmt: skip
-    backbone = wan_config(Path(base_vlm)) if fw["name"] == "WanOFT" else backbone_config(base_vlm)
+    backbone = (wan_config(Path(base_vlm)) if fw["name"].startswith("Wan")
+                else cosmos_config(Path(base_vlm)) if fw["name"].startswith("CosmoPredict2")
+                else backbone_config(base_vlm))  # fmt: skip
     return StarVLAConfig(backbone=backbone, head=HEADS[fw["name"]], gr00t=gr00t, pi=pi, fast=fast,
                          chunk=am["future_action_window_size"] + 1, action_dim=am["action_dim"],
                          cot_prompt=data.get("CoT_prompt", "{instruction}"), action_min=tuple(a["min"]),
@@ -225,7 +325,8 @@ def load_policy(run_dir: str | Path, base_vlm: str | Path) -> StarVLAPolicy:
     config = config_from_run(run_dir, base_vlm)
     (ckpt,) = (run_dir / "checkpoints").glob("steps_*_pytorch_model.pt")
     sd = torch.load(ckpt, map_location="cpu", mmap=True, weights_only=True)
-    sd = {n: v for k, v in sd.items() if (n := rename(k, config.head)) is not None}
+    wm: Literal["wan", "cosmos"] = "cosmos" if isinstance(config.backbone, CosmosWMConfig) else "wan"
+    sd = {n: v for k, v in sd.items() if (n := rename(k, config.head, wm)) is not None}
     if config.head == "fast":  # the LM head, tied to the embeddings (the stored copy is dropped)
         sd["head.lm_head.weight"] = sd["backbone.language_model.embed_tokens.weight"]
     with torch.device("meta"):
@@ -233,6 +334,8 @@ def load_policy(run_dir: str | Path, base_vlm: str | Path) -> StarVLAPolicy:
     policy.load_state_dict(sd, strict=True, assign=True)
     if isinstance(policy.backbone, WanWorldModel):
         policy.backbone.reset_buffers()
+        return policy.eval()
+    if isinstance(policy.backbone, CosmosWorldModel):  # (no buffers: its RoPE tables are built per forward)
         return policy.eval()
     if isinstance(policy.head, FASTHead):
         policy.head.lm_head.weight = policy.backbone.language_model.embed_tokens.weight
@@ -254,6 +357,20 @@ def load_wan(base: Path, config: WanWMConfig) -> WanWorldModel:
     return model
 
 
+def load_cosmos(base: Path, config: CosmosWMConfig) -> CosmosWorldModel:
+    """The Cosmos-Predict2-2B-Video2World folder's T5, DiT and Wan2.1 VAE (bf16, as the reference loads them) in a
+    `CosmosWorldModel` built on the meta device (strict; the VAE's decoder keys are dropped)."""
+    sd = {}
+    for sub in ("text_encoder", "transformer", "vae"):
+        for f in sorted((base / sub).glob("*.safetensors")):
+            sd |= {n: v.bfloat16() for k, v in load_file(str(f)).items()
+                   if (n := rename(f"backbone.{sub}.{k}", wm="cosmos"))}  # fmt: skip
+    with torch.device("meta"):
+        model = CosmosWorldModel(config)
+    model.load_state_dict({k.removeprefix("backbone."): v for k, v in sd.items()}, strict=True, assign=True)
+    return model
+
+
 def init_policy(base_vlm: str | Path, config: StarVLAConfig | None = None) -> StarVLAPolicy:
     """The training start (`build_framework`): the base VLM's weights (bf16, as `from_pretrained(dtype=torch.bfloat16)`
     loads them; WanOFT: the Wan2.2-TI2V-5B-Diffusers folder's) and a freshly initialized head (float32, torch's default
@@ -265,13 +382,16 @@ def init_policy(base_vlm: str | Path, config: StarVLAConfig | None = None) -> St
     policy.head = build_head(config)
     if isinstance(b, WanWMConfig):
         policy.backbone = load_wan(Path(base_vlm), b)
-        policy.query_proj = Float32Linear(config.width, config.chunk * config.width)
+    elif isinstance(b, CosmosWMConfig):
+        policy.backbone = load_cosmos(Path(base_vlm), b)
     else:
         policy.backbone = (
             load_qwen2_5_vl(base_vlm, b) if isinstance(b, Qwen2_5VLConfig) else load_qwen3_vl(base_vlm, b)
         )
         if isinstance(policy.head, FASTHead):
             policy.head.lm_head.weight = policy.backbone.language_model.embed_tokens.weight
+    if isinstance(b, (WanWMConfig, CosmosWMConfig)) and config.head == "oft":  # `action_query_proj`, freshly drawn
+        policy.query_proj = Float32Linear(config.width, config.chunk * config.width)
     policy.post_init()  # (the frozen modules of the new backbone)
     return policy
 
@@ -280,7 +400,8 @@ def load_processor(run_dir: str | Path, base_vlm: str | Path, fast: str | Path |
     """`fast`: the FAST tokenizer folder (physical-intelligence/fast), used for QwenFast only."""
     config = config_from_run(Path(run_dir), base_vlm)
     fast_file = Path(fast) / "tokenizer.json" if fast is not None and config.head == "fast" else None
-    tokenizer = Path(base_vlm) / ("tokenizer" if isinstance(config.backbone, WanWMConfig) else "") / "tokenizer.json"
+    wm = isinstance(config.backbone, (WanWMConfig, CosmosWMConfig))
+    tokenizer = Path(base_vlm) / ("tokenizer" if wm else "") / "tokenizer.json"
     return StarVLAProcessor(config, tokenizer_file=tokenizer, fast_tokenizer_file=fast_file)
 
 
